@@ -15,7 +15,7 @@ The proof is credential-free and synthetic: no authenticated provider, paid infe
 
 ## Decision
 
-Select **Pydantic AI Slim** as ExecIt's direct inference backend for the initial implementation. Use its direct model request interfaces; do not require Pydantic AI agent orchestration. The initial supported target is the **paid OpenAI API using API credentials**, with an explicit OpenAI Chat Completions model and provider for the path exercised in the qualification. The implementation may use Pydantic AI's public extension points where needed to preserve ExecIt's evidence contract.
+Select **Pydantic AI Slim** as ExecIt's direct inference backend for the initial implementation. Use its direct model request interfaces; do not require Pydantic AI agent orchestration. The initial supported target is the **paid OpenAI API using API credentials**, with an explicit OpenAI Chat Completions model and provider for the path exercised in the qualification. Only the standard OpenAI API endpoint is supported initially; reject custom endpoints before credential resolution or dispatch. A loopback endpoint remains a test-only injection. The implementation may use Pydantic AI's public extension points where needed to preserve ExecIt's evidence contract.
 
 The qualification pins are evidence of what was tested, not an automatically chosen production dependency range. [EXE-014](https://github.com/lrburkholder/ExecIt/issues/14) must establish supported versions and test the actual implementation. OpenAI model availability and authenticated behavior remain unverified until separately tested.
 
@@ -28,8 +28,9 @@ Free local and hosted models are deferred to [EXE-016](https://github.com/lrburk
 - Preserve missing or partial usage as unknown, separately from reported zero. Track interrupted streams and failed attempts without treating incomplete or unavailable evidence as measured usage.
 - Distinguish provider-reported charges, estimates and unknown cost. Record the inputs and provenance needed to interpret an estimate; do not present an estimate as an invoice, cash paid or preventive spending control.
 - Resolve credentials at the request boundary, reject missing credentials and unenforceable mandatory constraints before a provider request, and avoid disclosing secrets in errors, logs and evidence.
-- Bound and record attempts, prevent redundant SDK retries from multiplying the configured limit, and distinguish permanent failures from retryable failures. Do not silently retry after partial stream delivery or ambiguous remote execution without an explicit contract.
-- **Implement bounded backoff and `Retry-After` handling as follow-up work.** Until that behavior is implemented and tested, do not claim it exists or rely on immediate retries as a production retry policy. The precise release timing belongs to the implementation work.
+- Apply the configurable overall execution deadline and separate cleanup timeout specified by EXE-009. Retain the sanitized report on a caller-accessible handle before optional sink delivery.
+- Bound and record attempts, disable hidden SDK retries, and retry only when non-execution can be established. Implement and qualify bounded backoff with jitter and applicable `Retry-After` handling within the deadline; do not retry partial streams or ambiguous remote execution. The default allowance is one additional attempt, not a guarantee that any particular failure is eligible.
+- Replace callback exceptions with sanitized ExecIt-owned errors without exposing original exception context, while preserving cancellation semantics.
 - Preserve requested and provider-reported identities separately; propagate stream events, cancellation and cleanup without claiming local cancellation stops remote work or billing. No silent fallback or autonomous target selection.
 - Keep the default regression and qualification suite credential-free; authenticated testing, when undertaken, is separate evidence and may incur charges.
 

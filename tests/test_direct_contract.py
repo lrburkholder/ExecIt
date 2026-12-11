@@ -1,0 +1,301 @@
+"""Backend-independent execution contract; see tests/README.md for the bridge."""
+
+import importlib
+import json
+import os
+import unittest
+
+from support.protocol_double import ProtocolDouble, Response
+
+
+BRIDGE = os.environ.get("EXECIT_TEST_ADAPTER")
+
+
+def completion(usage=None):
+    payload = {
+        "id": "response-1", "object": "chat.completion", "created": 123,
+        "model": "reported-model", "choices": [{"index": 0,
+            "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+def event_stream(frames, *, done=True):
+    data = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+    return data + (b"data: [DONE]\n\n" if done else b"")
+
+
+def chunk(delta, *, finish_reason=None):
+    return {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+            "model": "reported-model", "choices": [{"index": 0,
+                "delta": delta, "finish_reason": finish_reason}]}
+
+
+@unittest.skipUnless(BRIDGE, "EXE-014 bridge not configured; no ExecIt implementation exists yet")
+class DirectContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bridge = importlib.import_module(BRIDGE)
+
+    def execute(self, server, **options):
+        return self.bridge.execute(server.url + "/v1", **options)
+
+    def test_explicit_target_identity_and_settings(self):
+        with ProtocolDouble([Response(200, completion({"prompt_tokens": 3, "completion_tokens": 2,
+                                                        "total_tokens": 5}))]) as server:
+            result = self.execute(server, temperature=0.25, max_output_tokens=17)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["requested_model"], "requested-model")
+            self.assertEqual(result["reported_model"], "reported-model")
+            self.assertEqual(result["response_id"], "response-1")
+            self.assertEqual(result["content"], "hello")
+            self.assertEqual(result["attempt_count"], 1)
+            request = server.requests[0]
+            self.assertEqual(request.path, "/v1/chat/completions")
+            self.assertEqual(request.body["model"], "requested-model")
+            self.assertEqual(request.body["messages"], [{"role": "user", "content": "hello double"}])
+            self.assertEqual(request.body["temperature"], 0.25)
+            self.assertEqual(request.body["max_completion_tokens"], 17)
+
+    def test_missing_usage_stays_unknown_and_reported_zero_stays_zero(self):
+        cases = [(completion(), None, None),
+                 (completion({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}), 0, 0)]
+        for payload, expected_input, expected_output in cases:
+            with self.subTest(usage=payload.get("usage")), ProtocolDouble([Response(200, payload)]) as server:
+                result = self.execute(server)
+                self.assertEqual(result["input_tokens"], expected_input)
+                self.assertEqual(result["output_tokens"], expected_output)
+                self.assertIsNone(result["cost"])
+
+    def test_partial_usage_preserves_each_counter_and_its_source(self):
+        cases = [({"prompt_tokens": 3}, 3, None), ({"completion_tokens": 0}, None, 0)]
+        for usage, expected_input, expected_output in cases:
+            with self.subTest(usage=usage), ProtocolDouble([Response(200, completion(usage))]) as server:
+                result = self.execute(server)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["input_tokens"], expected_input)
+                self.assertEqual(result["output_tokens"], expected_output)
+                for name, value in (("input", expected_input), ("output", expected_output)):
+                    self.assertEqual(result[f"{name}_token_source"],
+                                     "provider_reported" if value is not None else None)
+
+    def test_omitted_generation_settings_are_not_sent(self):
+        with ProtocolDouble([Response(200, completion())]) as server:
+            result = self.execute(server)
+            self.assertEqual(result["status"], "completed")
+            for key in ("temperature", "top_p", "max_tokens", "max_completion_tokens"):
+                self.assertNotIn(key, server.requests[0].body)
+
+    def test_missing_credential_and_unsupported_constraint_fail_before_dispatch(self):
+        for options, category in [({"credential": None}, "configuration"),
+                                  ({"unsupported_constraint": True}, "constraint")]:
+            with self.subTest(options=options), ProtocolDouble([]) as server:
+                result = self.execute(server, **options)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["failure_category"], category)
+                self.assertEqual(result["attempt_count"], 0)
+                self.assertEqual(server.requests, [])
+
+    def test_custom_endpoint_is_rejected_before_credential_resolution(self):
+        with ProtocolDouble([]) as server:
+            result = self.execute(server, custom_endpoint="https://other.invalid/v1")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_count"], 0)
+            self.assertFalse(result["credential_resolved"])
+            self.assertEqual(server.requests, [])
+
+    def test_ambient_endpoint_override_is_not_used(self):
+        with ProtocolDouble([Response(200, completion())]) as wrong_destination:
+            with ProtocolDouble([Response(200, completion())]) as server:
+                result = self.execute(server, ambient_endpoint=wrong_destination.url + "/v1")
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(wrong_destination.requests, [])
+
+    def test_redirect_does_not_forward_credentials_or_change_target(self):
+        with ProtocolDouble([Response(200, completion())]) as destination:
+            redirect = Response(307, {}, {"Location": destination.url + "/v1/chat/completions"})
+            with ProtocolDouble([redirect]) as server:
+                result = self.execute(server, credential="synthetic-key")
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(destination.requests, [])
+
+    def test_negative_retry_allowance_is_rejected_before_dispatch(self):
+        with ProtocolDouble([]) as server:
+            result = self.execute(server, retry_allowance=-1)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure_category"], "configuration")
+            self.assertEqual(result["attempt_count"], 0)
+            self.assertEqual(server.requests, [])
+
+    def test_invalid_timeouts_are_rejected_before_dispatch(self):
+        for timeout in (0, -1, float("inf"), float("nan")):
+            with self.subTest(timeout=timeout), ProtocolDouble([]) as server:
+                result = self.execute(server, timeout=timeout)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["failure_category"], "configuration")
+                self.assertEqual(result["attempt_count"], 0)
+                self.assertEqual(server.requests, [])
+
+    def test_authentication_failure_does_not_retry_or_disclose_credential(self):
+        secret = "synthetic-secret-do-not-disclose"
+        with ProtocolDouble([Response(401, {"error": {"message": secret, "code": "invalid_api_key"}})]) as server:
+            result = self.execute(server, credential=secret, retry_allowance=2)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure_category"], "authentication")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertNotIn(secret, repr(result))
+
+    def test_server_failure_is_not_replayed_without_proof_of_non_execution(self):
+        with ProtocolDouble([Response(500, {"error": {"message": "server error"}}),
+                             Response(200, completion())]) as server:
+            result = self.execute(server, retry_allowance=2)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertIsNone(result["input_tokens"])
+            self.assertIsNone(result["cost"])
+            self.assertEqual(result["attempts"][0]["outcome"], "failed")
+            self.assertIsNone(result["attempts"][0]["input_tokens"])
+
+    def test_qualified_before_send_failure_uses_only_allowed_retry(self):
+        with ProtocolDouble([Response(200, completion({"prompt_tokens": 0,
+                                                       "completion_tokens": 2, "total_tokens": 2}))]) as server:
+            result = self.execute(server, retry_allowance=1, before_send_failures=1)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["attempt_count"], 2)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual([attempt["outcome"] for attempt in result["attempts"]],
+                             ["failed", "completed"])
+            self.assertIsNone(result["attempts"][0]["input_tokens"])
+            self.assertEqual(result["attempts"][1]["input_tokens"], 0)
+            self.assertEqual(result["input_tokens"], 0)
+            self.assertNotEqual(result["input_token_completeness"], "complete")
+            self.assertEqual(len(result["backoff_delays"]), 1)
+            self.assertGreaterEqual(result["backoff_delays"][0], 0)
+            self.assertLess(result["backoff_delays"][0], 30)
+
+    def test_zero_retry_allowance_does_not_replay_qualified_failure(self):
+        with ProtocolDouble([Response(200, completion())]) as server:
+            result = self.execute(server, retry_allowance=0, before_send_failures=1)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(server.requests, [])
+            self.assertEqual(result["backoff_delays"], [])
+
+    def test_default_retry_allowance_stops_after_one_additional_attempt(self):
+        with ProtocolDouble([Response(200, completion())]) as server:
+            result = self.execute(server, before_send_failures=2)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_count"], 2)
+            self.assertEqual([attempt["ordinal"] for attempt in result["attempts"]], [1, 2])
+            self.assertEqual(server.requests, [])
+            self.assertEqual(len(result["backoff_delays"]), 1)
+
+    def test_invalid_response_is_a_failure_without_invented_usage(self):
+        with ProtocolDouble([Response(200, b"{not-json")]) as server:
+            result = self.execute(server, retry_allowance=2)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertIsNone(result["input_tokens"])
+            self.assertIsNone(result["output_tokens"])
+            self.assertIsNone(result["cost"])
+
+    def test_stream_preserves_content_reasoning_and_final_usage(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "reasoning_content": "think"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"content": "hello"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [],
+             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+        ]
+        with ProtocolDouble([Response(200, event_stream(frames), {"Content-Type": "text/event-stream"})]) as server:
+            result = self.execute(server, stream=True)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["content"], "hello")
+            self.assertEqual(result["content_deltas"], ["hello"])
+            self.assertEqual(result["reasoning_deltas"], ["think"])
+            self.assertEqual(result["input_tokens"], 3)
+            self.assertEqual(result["output_tokens"], 2)
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertTrue(server.requests[0].body["stream"])
+
+    def test_interrupted_stream_keeps_partial_content_without_replay(self):
+        stream = event_stream([chunk({"role": "assistant", "content": "partial"})], done=False)
+        with ProtocolDouble([Response(200, stream, {"Content-Type": "text/event-stream"}, interrupt=True),
+                             Response(200, completion())]) as server:
+            result = self.execute(server, stream=True, retry_allowance=2)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["content"], "partial")
+            self.assertEqual(result["content_deltas"], ["partial"])
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(result["attempts"][0]["stream_state"], "interrupted")
+            self.assertIsNone(result["input_tokens"])
+            self.assertIsNone(result["output_tokens"])
+
+    def test_interrupted_stream_preserves_observed_partial_usage(self):
+        usage_frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                       "model": "reported-model", "choices": [],
+                       "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}}
+        stream = event_stream([chunk({"role": "assistant", "content": "partial"}), usage_frame], done=False)
+        with ProtocolDouble([Response(200, stream, {"Content-Type": "text/event-stream"}, interrupt=True)]) as server:
+            result = self.execute(server, stream=True)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["input_tokens"], 3)
+            self.assertEqual(result["output_tokens"], 0)
+            self.assertEqual(result["input_token_source"], "provider_reported")
+            self.assertEqual(result["input_token_completeness"], "partial")
+            self.assertEqual(result["attempts"][0]["stream_state"], "interrupted")
+
+    def test_callback_failure_retains_report_and_does_not_expose_exception(self):
+        secret = "synthetic-callback-secret"
+        stream = event_stream([chunk({"role": "assistant", "content": "hello"})])
+        with ProtocolDouble([Response(200, stream, {"Content-Type": "text/event-stream"})]) as server:
+            result = self.execute(server, stream=True, callback_error=secret, retry_allowance=2)
+            self.assertEqual(result["raised_error"], "callback")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure_category"], "callback")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertIsNone(result["exception_context"])
+            self.assertNotIn(secret, result["exception_text"])
+            self.assertNotIn(secret, repr(result))
+
+    def test_overall_timeout_stops_stalled_request_without_replay(self):
+        with ProtocolDouble([Response(200, completion(), hold=True), Response(200, completion())]) as server:
+            result = self.execute(server, timeout=1.0, retry_allowance=2)
+            self.assertTrue(server.request_received.is_set())
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure_detail"], "timeout")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertIsNone(result["input_tokens"])
+            self.assertIsNone(result["cost"])
+
+    def test_cancellation_propagates_and_report_survives_sink_failure(self):
+        with ProtocolDouble([Response(200, completion(), hold=True)]) as server:
+            result = self.execute(server, cancel_after_dispatch=server.request_received, sink_error=True)
+            self.assertTrue(server.request_received.is_set())
+            self.assertEqual(result["raised_error"], "cancelled")
+            self.assertEqual(result["status"], "cancelled")
+            self.assertEqual(result["failure_category"], "cancelled")
+            self.assertEqual(result["attempt_count"], 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(result["sink_state"], "failed")
+            self.assertIsNone(result["input_tokens"])
+
+
+if __name__ == "__main__":
+    unittest.main()
