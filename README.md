@@ -15,6 +15,7 @@ The distribution and import names are provisional until the first release is acc
 ExecIt is intended to provide application-independent execution mechanisms for explicitly selected model and agent targets, including constraints and execution evidence. Consumers retain decisions about policy, orchestration, roles and durable application state. Battalion is an initial consumer, not an architectural dependency or owner; ExecIt is not a workflow engine or agent orchestration framework.
 
 The initial direct inference backend is selected in [ADR 0001](docs/adr/0001-direct-inference-backend.md).
+The proposed request, result and streaming boundary is specified in the [direct inference contract](docs/exe-009-direct-inference-contract.md).
 
 ## Release status
 
