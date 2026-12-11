@@ -16,6 +16,7 @@ ExecIt is intended to provide application-independent execution mechanisms for e
 
 The initial direct inference backend is selected in [ADR 0001](docs/adr/0001-direct-inference-backend.md).
 The proposed request, result and streaming boundary is specified in the [direct inference contract](docs/exe-009-direct-inference-contract.md).
+The proposed usage, attempt and qualification evidence is specified in the [execution evidence contract](docs/exe-011-execution-evidence-contract.md).
 
 ## Release status
 
