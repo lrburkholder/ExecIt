@@ -414,6 +414,94 @@ class AdapterTests(unittest.TestCase):
         with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
             asyncio.run(run(server))
 
+    def test_early_usage_frame_does_not_claim_final_coverage(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [],
+             "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "content": "later output"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames) + b"data: [DONE]\n\n"
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello"),), "key-ref", ())
+            transport = LoopbackTransport(server.url + "/v1")
+            try:
+                result = await Execution(request, credential_resolver=lambda _: "synthetic-key",
+                                         stream=True, _transport=transport).run()
+                self.assertEqual(result.status, "completed")
+                self.assertEqual(result.output_usage.value, 0)
+                self.assertNotEqual(result.output_usage.completeness, "complete")
+                self.assertNotEqual(result.attempts[0].token_observations[1].completeness, "complete")
+            finally:
+                await transport.aclose()
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_stream_retains_ordered_reasoning_without_callback_and_on_interruption(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "reasoning_content": "think"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"content": "hello"}, "finish_reason": None}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+        async def run(server, interrupted):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello"),), "key-ref", ())
+            transport = LoopbackTransport(server.url + "/v1")
+            reports = []
+            try:
+                result = await Execution(request, credential_resolver=lambda _: "synthetic-key",
+                                         stream=True, sink=reports.append, _transport=transport).run()
+                self.assertEqual(result.status, "failed" if interrupted else "completed")
+                self.assertEqual([(p.kind, p.text) for p in result.output_parts],
+                                 [("reasoning", "think"), ("content", "hello")])
+                self.assertEqual(result.content, "hello")
+                self.assertEqual(reports[0].output_parts, ())
+            finally:
+                await transport.aclose()
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                data = wire if interrupted else wire + b"data: [DONE]\n\n"
+                with ProtocolDouble([Response(200, data, {"Content-Type": "text/event-stream"},
+                                              interrupt=interrupted)]) as server:
+                    asyncio.run(run(server, interrupted))
+
+    def test_reasoning_survives_callback_failure_but_not_in_sink_evidence(self):
+        frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [{"index": 0,
+                     "delta": {"role": "assistant", "reasoning_content": "private thought"},
+                     "finish_reason": None}]}
+        wire = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode()
+        async def run(server):
+            from execit import CallbackError
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello"),), "key-ref", ())
+            transport = LoopbackTransport(server.url + "/v1")
+            reports = []
+            def callback(_):
+                raise ValueError("synthetic callback failure")
+            handle = Execution(request, credential_resolver=lambda _: "synthetic-key",
+                               stream=True, on_event=callback, sink=reports.append, _transport=transport)
+            try:
+                with self.assertRaises(CallbackError):
+                    await handle.run()
+                self.assertEqual([(p.kind, p.text) for p in handle.report.output_parts],
+                                 [("reasoning", "private thought")])
+                self.assertEqual(reports[0].output_parts, ())
+                self.assertNotIn("private thought", repr(reports[0]))
+            finally:
+                await transport.aclose()
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
     def test_interrupted_stream_retains_observed_text_and_usage(self):
         frames = [
             {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
@@ -761,6 +849,8 @@ class AdapterTests(unittest.TestCase):
                     await task
                 self.assertEqual(handle.report.status, "cancelled")
                 self.assertEqual(handle.report.content, "partial")
+                self.assertEqual([(part.kind, part.text) for part in handle.report.output_parts],
+                                 [("content", "partial")])
                 self.assertTrue(handle.cleanup_incomplete)
                 self.assertEqual(len(server.requests), 1)
             finally:

@@ -9,6 +9,13 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class OutputPart:
+    """An ordered, typed output fragment retained in an execution result."""
+    kind: Literal["content", "reasoning"]
+    text: str
+
+
+@dataclass(frozen=True)
 class StreamEvent:
     kind: str
     text: str

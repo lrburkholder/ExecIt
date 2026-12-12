@@ -72,7 +72,9 @@ Content and reasoning `StreamEvent` values carry `kind` and `text`; a final
 `TerminalEvent` has `kind="terminal"` and carries the `result`. Synchronous
 callbacks run in a worker thread; asynchronous callbacks run on the event loop.
 ExecIt waits for each callback before delivering the next event. The final result
-is also returned by `run()` and retained on the handle. Callback failures raise
+is also returned by `run()` and retained on the handle. Its ordered `output_parts`
+retain both content and reasoning fragments, including partial output on interruption;
+`content` remains the concatenated text content. Callback failures raise
 `CallbackError`; cancellation propagates after local cleanup. In those exceptional
 cases, or when cleanup prevents terminal delivery, the retained report is available
 on the handle. A sink may receive evidence without generated content. A callback
@@ -80,7 +82,9 @@ that continues after cancellation can be marked as incomplete cleanup;
 synchronous worker threads cannot be forcibly stopped.
 
 The provider's finish reason is separate from execution status and may be
-unknown. Unknown usage or cost stays unknown, rather than becoming zero. The current
+unknown. Stream usage is retained as reported, but its completeness remains unknown
+when the coverage of its frames cannot be established. Unknown usage or cost stays
+unknown, rather than becoming zero. The current
 adapter does not calculate cost. Automatic retries are limited to the narrowly
 qualified before-send connection case described in the implementation status;
 ambiguous failures are not replayed. Local cancellation does not prove remote

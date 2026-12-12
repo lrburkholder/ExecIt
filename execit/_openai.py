@@ -25,7 +25,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from .request import Failure
 from ._retry import is_before_send
 from .evidence import Attempt, BackendIdentity
-from .events import StreamEvent
+from .events import OutputPart, StreamEvent
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class AttemptResult:
     before_send: bool = False
     backend: BackendIdentity | None = None
     finish_reason: str | None = None
+    output_parts: tuple[OutputPart, ...] = ()
 
 
 class _SSECompletionTracker:
@@ -252,6 +253,7 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
     initiated = False
     streamed = None
     content_parts = []
+    output_parts = []
     callback_failed = False
     before_send = False
     owned_transport = transport is None
@@ -301,6 +303,7 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                                     raise _UnsupportedResponse
                                 continue
                             if text:
+                                output_parts.append(OutputPart(kind, text))
                                 if kind == "content":
                                     content_parts.append(text)
                                 if on_event is not None:
@@ -335,7 +338,7 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
             on_interrupted(AttemptResult("cancelled", (attempt,), failure,
                                          content="".join(content_parts) if content_parts else None,
                                          reported_model=reported_model, response_id=response_id, backend=backend,
-                                         finish_reason=finish_reason))
+                                         finish_reason=finish_reason, output_parts=tuple(output_parts)))
         raise
     except ModelQuotaExceededError:
         failure = Failure("provider", "Provider request failed", phase="provider", detail="quota")
@@ -394,7 +397,7 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                             reported_model, response_id, identities, finish_reason, finish_observations),) if initiated else ()
         return AttemptResult("failed", attempts, failure, content="".join(content_parts) if content_parts else None,
                              reported_model=reported_model, response_id=response_id, before_send=before_send,
-                             backend=backend, finish_reason=finish_reason)
+                             backend=backend, finish_reason=finish_reason, output_parts=tuple(output_parts))
     input_tokens, output_tokens, _ = observed
     frames = tuple(getattr(streamed, "observed_frames", ())) if stream else ((observed,) if any(v is not None for v in observed) else ())
     if stream:
@@ -413,4 +416,5 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                                                 finish_reason_observations=finish_observations),),
                          content="".join(content_parts) if stream else "".join(part.content for part in response.parts),
                          reported_model=model_id, response_id=response_id, backend=backend,
-                         finish_reason=finish_reason)
+                         finish_reason=finish_reason, output_parts=tuple(output_parts) if stream else
+                         tuple(OutputPart("content", part.content) for part in response.parts))

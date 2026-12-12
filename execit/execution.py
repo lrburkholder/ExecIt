@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .request import Failure, Target, _positive, preflight
 from .evidence import Attempt, BackendIdentity, CostEvidence, RequestedIdentity, summarize_tokens
-from .events import TerminalEvent
+from .events import OutputPart, TerminalEvent
 
 
 class CallbackError(Exception):
@@ -51,6 +51,7 @@ class Result:
     cost: None = None
     backend: BackendIdentity | None = None
     finish_reason: str | None = None
+    output_parts: tuple[OutputPart, ...] = ()
 
     @property
     def input_token_completeness(self):
@@ -297,7 +298,8 @@ class Execution:
                              reported_model=attempt_result.reported_model if attempt_result is not None else None,
                              response_id=attempt_result.response_id if attempt_result is not None else None,
                              backend=attempt_result.backend if attempt_result is not None else None,
-                             finish_reason=attempt_result.finish_reason if attempt_result is not None else None)
+                             finish_reason=attempt_result.finish_reason if attempt_result is not None else None,
+                             output_parts=getattr(attempt_result, "output_parts", ()) if attempt_result is not None else ())
         # Cancellation and callback failure propagate with the retained report;
         # ordinary stream results have one final event before sink delivery.
         terminal_after_timeout = (abandoned and failure is not None and failure.detail == "timeout"
@@ -337,7 +339,7 @@ class Execution:
         begin_cleanup()
         if self.sink is not None:
             async def deliver():
-                evidence = replace(self.report, content=None) if self.report.content is not None else self.report
+                evidence = replace(self.report, content=None, output_parts=())
                 if inspect.iscoroutinefunction(self.sink):
                     await self.sink(evidence)
                 else:

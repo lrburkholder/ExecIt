@@ -34,7 +34,10 @@ omitted when unspecified. Unsupported message and response shapes fail rather
 than being silently discarded.
 
 `stream=True` enables synchronous or asynchronous `on_event` callbacks for
-ordered `content` and `reasoning` text deltas. Synchronous callbacks run in a
+ordered `content` and `reasoning` text deltas. Results retain these ordered,
+typed output parts even without a callback or after interruption; the separate
+`content` field concatenates content text only. Evidence sinks receive neither
+field. Synchronous callbacks run in a
 worker thread; asynchronous callbacks run on the event loop. Each callback
 finishes before the next event is delivered. Normal completion and ordinary
 stream failure deliver one `TerminalEvent` carrying the retained `Result` before
@@ -60,7 +63,9 @@ The result retains a sanitized provider finish reason separately from execution
 status, with conflicting observed stream reasons retained per attempt. Missing
 or conflicting reasons remain unknown. The report distinguishes requested identity and provider-reported identity,
 records the loaded backend's distribution version when known, and keeps token
-observations per attempt. Unknown cost is not a zero charge or an estimate.
+observations per attempt. A completed stream's usage coverage is unknown until
+the scope and finality of the usage frame can be established; interrupted stream
+observations remain partial. Unknown cost is not a zero charge or an estimate.
 The evidence is ephemeral and has no versioned serialization or persistence
 guarantee. Callers must choose non-secret request IDs and target names.
 

@@ -226,12 +226,24 @@ class DirectContractTests(unittest.TestCase):
             self.assertEqual(result["content"], "hello")
             self.assertEqual(result["content_deltas"], ["hello"])
             self.assertEqual(result["reasoning_deltas"], ["think"])
+            self.assertEqual(result["output_parts"], [("reasoning", "think"), ("content", "hello")])
             self.assertEqual(result["terminal_count"], 1)
             self.assertTrue(result["terminal_matches_result"])
             self.assertEqual(result["input_tokens"], 3)
             self.assertEqual(result["output_tokens"], 2)
             self.assertEqual(result["attempt_count"], 1)
             self.assertTrue(server.requests[0].body["stream"])
+
+    def test_stream_usage_before_later_output_is_not_complete(self):
+        usage = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [],
+                 "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}}
+        frames = [usage, chunk({"role": "assistant", "content": "later"}), chunk({}, finish_reason="stop")]
+        with ProtocolDouble([Response(200, event_stream(frames), {"Content-Type": "text/event-stream"})]) as server:
+            result = self.execute(server, stream=True)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["output_tokens"], 0)
+            self.assertNotEqual(result["output_token_completeness"], "complete")
 
     def test_interrupted_stream_keeps_partial_content_without_replay(self):
         stream = event_stream([chunk({"role": "assistant", "content": "partial"})], done=False)

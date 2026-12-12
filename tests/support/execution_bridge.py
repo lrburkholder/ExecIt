@@ -81,6 +81,8 @@ def execute(base_url, **options):
                 "input_token_source": report.input_usage.source,
                 "output_token_source": report.output_usage.source,
                 "input_token_completeness": report.input_token_completeness,
+                "output_token_completeness": report.output_usage.completeness,
+                "output_parts": [(part.kind, part.text) for part in report.output_parts],
                 "backoff_delays": handle.backoff_delays,
                 "content_deltas": [event.text for event in events if event.kind == "content"],
                 "reasoning_deltas": [event.text for event in events if event.kind == "reasoning"],

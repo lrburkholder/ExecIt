@@ -89,7 +89,7 @@ class Attempt:
     def token_observations(self):
         if self.outcome != "completed" or self.stream_state == "interrupted":
             completeness = "partial"
-        elif len(self.usage_observations) == 1:
+        elif self.stream_state == "not_streamed" and len(self.usage_observations) == 1:
             completeness = "complete"
         else:
             completeness = "unknown"
@@ -120,7 +120,8 @@ def summarize_tokens(attempts, field):
                                  for attempt in attempts))
     if not complete_coverage:
         completeness = "partial"
-    elif any(len(attempt.usage_observations) > 1 for attempt in attempts):
+    elif any(attempt.stream_state != "not_streamed" or len(attempt.usage_observations) > 1
+             for attempt in attempts):
         completeness = "unknown"
     else:
         completeness = "complete"
