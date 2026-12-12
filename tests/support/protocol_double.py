@@ -13,6 +13,7 @@ class Response:
     headers: dict = field(default_factory=dict)
     interrupt: bool = False
     hold: bool = False
+    hold_after_body: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,11 +57,14 @@ class ProtocolDouble:
                 headers = {"Content-Type": "application/json", **response.headers}
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(data) + int(response.interrupt)))
+                self.send_header("Content-Length", str(len(data) + int(response.interrupt or response.hold_after_body)))
                 self.end_headers()
                 try:
                     self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                    self.wfile.flush()
+                    if response.hold_after_body:
+                        double._release.wait(5)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
                 if response.interrupt:
                     self.close_connection = True

@@ -6,6 +6,23 @@ A **protocol double** is a controlled local HTTP peer. `test_protocol_double.py`
 
 ## EXE-014 bridge
 
+`support.bridge_transport.LoopbackTransport` is a test-only building block for
+the bridge. It accepts only a numeric `127.0.0.1` HTTP endpoint and forwards
+only the standard OpenAI Chat Completions request to that endpoint. It can
+inject a `BeforeSendFailure` before opening a connection. The execution
+adapter still needs to qualify how it recognizes this failure through the
+backend; this transport alone does not establish retry eligibility. Its tests
+require `httpx2` and can be run with the EXE-004 qualification environment:
+`.exe004-pydantic/Scripts/python.exe -B -m unittest discover -s tests -p test_bridge_transport.py -v`.
+`support.execution_bridge` covers streaming, non-streaming, and injected
+before-send failures. It loads the backend before starting the execution
+deadline. The before-send marker is only emitted by the test transport: no
+ordinary HTTP response or generic connection error is currently qualified for
+automatic retry. Consequently a `Retry-After` response is not replayed, even
+when a retry allowance remains. Eligible test failures use full-jitter backoff
+between zero and `min(0.25 * 2 ** (attempt - 1), 5)` seconds, bounded by the
+overall deadline. These tests do not establish production retry eligibility.
+
 EXE-014 must provide a test-only importable module, set `EXECIT_TEST_ADAPTER` to its module name, and run `python -B tests/run_contract.py` as the implementation gate. The gate fails if the bridge is missing, cannot be imported, or any contract test is skipped. Its synchronous `execute(base_url, **options)` creates and runs a real ExecIt execution, then returns a normalized dictionary described below. `base_url` is injected through a **test-only transport seam**, not the public target or an environment endpoint override; the seam must route all network traffic to the supplied local double and reject any external connection. The bridge must not implement execution semantics, invent evidence, or derive observations from the double's recorded requests. It only constructs inputs, invokes the implementation and translates its actual result and events.
 
 Defaults: explicit OpenAI model `requested-model`, one user message `hello double`, and a synthetic credential. The optional arguments `credential`, `unsupported_constraint`, `custom_endpoint`, `retry_allowance`, `temperature`, `max_output_tokens`, `timeout`, and `stream` select inputs to the real API; `credential=None` means a missing reference. A custom endpoint is passed to the public request, separately from the local transport seam. `ambient_endpoint` temporarily configures the SDK's normal environment override and restores it afterward. The bridge records whether the credential resolver was invoked as `credential_resolved`. `callback_error` installs a callback that raises an exception containing that value. `cancel_after_dispatch` supplies a threading event set when the peer receives the request; the bridge waits without blocking the execution event loop before cancelling. `sink_error` configures a failing evidence sink. The bridge must retain the execution handle and inspect the actual exception and report rather than replacing or fabricating them.

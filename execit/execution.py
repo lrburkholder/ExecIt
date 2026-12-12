@@ -1,0 +1,247 @@
+"""Execution handle, deadlines, cleanup, and in-memory reporting."""
+import asyncio
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import inspect
+import random
+import time
+from uuid import uuid4
+
+from .request import Failure, Target, _positive, preflight
+from .evidence import CostEvidence, RequestedIdentity, summarize_tokens
+
+
+class CallbackError(Exception):
+    """A caller callback failed; its original exception is not exposed."""
+
+
+@dataclass(frozen=True)
+class Result:
+    request_id: str
+    report_id: str
+    status: str
+    requested_target: object
+    started_at: datetime
+    ended_at: datetime
+    attempts: tuple
+    failure: Failure | None
+    content: str | None = None
+    reported_model: str | None = None
+    response_id: str | None = None
+    cost: None = None
+
+    @property
+    def input_token_completeness(self):
+        return self.input_usage.completeness if self.input_usage.value is not None else None
+
+    @property
+    def input_usage(self):
+        return summarize_tokens(self.attempts, "input_tokens")
+
+    @property
+    def output_usage(self):
+        return summarize_tokens(self.attempts, "output_tokens")
+
+    @property
+    def cost_evidence(self):
+        return CostEvidence()
+
+    @property
+    def requested_identity(self):
+        if self.requested_target is None:
+            return None
+        return RequestedIdentity(self.requested_target.provider, self.requested_target.model)
+
+
+async def _run_adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
+    from ._openai import execute_once
+    return await execute_once(request, credential, transport=transport, on_attempt=on_attempt,
+                              stream=stream, on_event=on_event, on_interrupted=on_interrupted)
+
+
+class Execution:
+    """Single-use handle which retains its report before sink delivery.
+
+    Adapter cleanup and evidence delivery share the cleanup timeout. A task
+    still running when that budget expires marks ``cleanup_incomplete``.
+    Synchronous sinks run in a worker thread which cannot be forcibly stopped;
+    local cancellation does not establish that remote execution has stopped.
+    """
+
+    def __init__(self, request, *, credential_resolver, sink=None, stream=False, on_event=None, _transport=None,
+                 _sleep=asyncio.sleep):
+        self.request = request
+        self.credential_resolver = credential_resolver
+        self.sink = sink
+        self._transport = _transport
+        self._sleep = _sleep
+        self.backoff_delays = []
+        self.stream = stream
+        self.on_event = on_event
+        self.report = None
+        self.sink_state = "not_requested" if sink is None else "pending"
+        self.cleanup_incomplete = False
+        self._started = False
+
+    async def run(self):
+        if self._started:
+            raise RuntimeError("Execution handle is single-use")
+        self._started = True
+        started = datetime.now(timezone.utc)
+        monotonic_started = time.monotonic()
+        attempt_result = None
+        attempt_started = []
+        interrupted = []
+        history = []
+        timed_out_attempts = ()
+        cancelled = False
+        abandoned = False
+        cleanup_deadline = None
+        cleanup_budget = self.request.cleanup_timeout if _positive(self.request.cleanup_timeout) else 5
+
+        def begin_cleanup():
+            nonlocal cleanup_deadline
+            if cleanup_deadline is None:
+                cleanup_deadline = time.monotonic() + cleanup_budget
+
+        def consume_outcome(done):
+            try:
+                done.result()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        async def stop_adapter(task):
+            nonlocal abandoned
+            abandoned = True
+            begin_cleanup()
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=max(0, cleanup_deadline - time.monotonic()))
+            if not done:
+                self.cleanup_incomplete = True
+                task.add_done_callback(consume_outcome)
+            else:
+                consume_outcome(task)
+
+        def dispatch_event(event):
+            if not abandoned and self.on_event is not None:
+                self.on_event(event)
+
+        failure = preflight(self.request)
+        if failure is None:
+            try:
+                async def resolve():
+                    if inspect.iscoroutinefunction(self.credential_resolver):
+                        return await self.credential_resolver(self.request.credential)
+                    value = await asyncio.to_thread(self.credential_resolver, self.request.credential)
+                    return await value if inspect.isawaitable(value) else value
+                credential = await asyncio.wait_for(resolve(), timeout=self.request.timeout)
+                if not isinstance(credential, str) or not credential:
+                    failure = Failure("configuration", "Credential resolution failed", phase="credential")
+                else:
+                    remaining = self.request.timeout - (time.monotonic() - monotonic_started)
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async def run_attempts():
+                        for ordinal in range(1, self.request.retry_allowance + 2):
+                            attempt_started.clear()
+                            interrupted.clear()
+                            result = await _run_adapter(self.request, credential, self._transport,
+                                                        attempt_started.append, self.stream,
+                                                        dispatch_event if self.on_event is not None else None,
+                                                        interrupted.append)
+                            if abandoned:
+                                return result
+                            history.extend(replace(attempt, ordinal=ordinal) for attempt in result.attempts)
+                            attempt_started.clear()
+                            if not result.before_send or ordinal > self.request.retry_allowance:
+                                return replace(result, attempts=tuple(history))
+                            delay = random.uniform(0, min(0.25 * (2 ** min(ordinal - 1, 5)), 5.0))
+                            remaining_delay_budget = self.request.timeout - (time.monotonic() - monotonic_started)
+                            if delay >= remaining_delay_budget:
+                                return replace(result, attempts=tuple(history))
+                            self.backoff_delays.append(delay)
+                            await self._sleep(delay)
+                    adapter_task = asyncio.create_task(run_attempts())
+                    try:
+                        done, _ = await asyncio.wait({adapter_task}, timeout=remaining)
+                        if not done:
+                            await stop_adapter(adapter_task)
+                            raise TimeoutError
+                        attempt_result = adapter_task.result()
+                    except asyncio.CancelledError:
+                        await stop_adapter(adapter_task)
+                        raise
+                    failure = attempt_result.failure
+                del credential
+            except asyncio.CancelledError:
+                cancelled = True
+                failure = Failure("cancelled", "Execution cancelled", phase="provider" if attempt_started else "credential")
+                if interrupted:
+                    attempt = replace(interrupted[0].attempts[0], ordinal=len(history) + 1)
+                    attempt_result = replace(interrupted[0], attempts=(*history, attempt), failure=failure)
+                elif attempt_started:
+                    from ._openai import Attempt
+                    timed_out_attempts = (*history, Attempt(len(history) + 1, attempt_started[0], datetime.now(timezone.utc),
+                                                            "cancelled", failure=failure))
+                else:
+                    timed_out_attempts = tuple(history)
+            except TimeoutError:
+                failure = Failure("provider", "Execution timed out",
+                                  phase="provider" if attempt_started else "credential")
+                if interrupted:
+                    attempt = replace(interrupted[0].attempts[0], ordinal=len(history) + 1, outcome="failed", failure=failure)
+                    attempt_result = replace(interrupted[0], status="failed", attempts=(*history, attempt), failure=failure)
+                elif attempt_started:
+                    from ._openai import Attempt
+                    timed_out_attempts = (*history, Attempt(len(history) + 1, attempt_started[0], datetime.now(timezone.utc),
+                                                            "failed", failure=failure))
+                else:
+                    timed_out_attempts = tuple(history)
+            except Exception:
+                failure = Failure("configuration", "Credential resolution failed", phase="credential")
+        target = self.request.target
+        safe_target = Target(target.provider, target.model) if isinstance(target, Target) else None
+        self.report = Result(self.request.request_id, uuid4().hex,
+                             attempt_result.status if attempt_result is not None else ("cancelled" if cancelled else "failed"), safe_target,
+                             started, datetime.now(timezone.utc),
+                             attempt_result.attempts if attempt_result is not None else timed_out_attempts, failure,
+                             content=attempt_result.content if attempt_result is not None else None,
+                             reported_model=attempt_result.reported_model if attempt_result is not None else None,
+                             response_id=attempt_result.response_id if attempt_result is not None else None)
+        begin_cleanup()
+        if self.sink is not None:
+            async def deliver():
+                evidence = replace(self.report, content=None) if self.report.content is not None else self.report
+                if inspect.iscoroutinefunction(self.sink):
+                    await self.sink(evidence)
+                else:
+                    result = await asyncio.to_thread(self.sink, evidence)
+                    if inspect.isawaitable(result):
+                        await result
+            # A sink may ignore cancellation; do not await it past the budget.
+            budget = max(0, cleanup_deadline - time.monotonic())
+            task = asyncio.create_task(deliver())
+            try:
+                done, _ = await asyncio.wait({task}, timeout=budget)
+                if not done:
+                    self.sink_state = "timed_out"
+                    self.cleanup_incomplete = True
+                    task.add_done_callback(consume_outcome)
+                    task.cancel()
+                else:
+                    try:
+                        task.result()
+                        self.sink_state = "delivered"
+                    except (asyncio.CancelledError, Exception):
+                        self.sink_state = "failed"
+            except asyncio.CancelledError:
+                self.sink_state = "cancelled"
+                self.cleanup_incomplete = True
+                task.add_done_callback(consume_outcome)
+                task.cancel()
+                raise
+        if cancelled:
+            raise asyncio.CancelledError
+        if failure is not None and failure.category == "callback":
+            raise CallbackError("Stream callback failed")
+        return self.report

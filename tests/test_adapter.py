@@ -1,0 +1,367 @@
+import asyncio
+import unittest
+import json
+import traceback
+from unittest.mock import patch
+
+try:
+    import httpx2
+    import pydantic_ai
+    from support.bridge_transport import LoopbackTransport
+except ModuleNotFoundError as exc:
+    if exc.name not in ("httpx2", "pydantic_ai"):
+        raise
+    httpx2 = None
+
+from execit import Execution, Generation, Message, Request, Target
+from support.protocol_double import ProtocolDouble, Response
+
+
+def completion(usage=None):
+    payload = {"id": "response-1", "object": "chat.completion", "created": 123,
+               "model": "reported-model", "choices": [{"index": 0,
+               "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]}
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+@unittest.skipUnless(httpx2, "Pydantic AI and httpx2 are required for adapter tests")
+class AdapterTests(unittest.TestCase):
+    def execute(self, server, **changes):
+        request = Request("request-1", Target("openai", "requested-model"),
+                          (Message("user", "hello double"),), "key-ref", (),
+                          generation=Generation(temperature=0.25, max_output_tokens=17), **changes)
+        async def run():
+            from execit._openai import execute_once
+            transport = LoopbackTransport(server.url + "/v1")
+            return await execute_once(request, "synthetic-key", transport=transport)
+        return asyncio.run(run())
+
+    def test_response_and_partial_usage_are_observed(self):
+        with ProtocolDouble([Response(200, completion({"prompt_tokens": 0}))]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.content, "hello")
+            self.assertEqual(result.reported_model, "reported-model")
+            self.assertEqual(result.response_id, "response-1")
+            self.assertEqual(result.attempts[0].reported_model, "reported-model")
+            self.assertEqual(result.attempts[0].response_id, "response-1")
+            self.assertEqual(result.attempts[0].input_tokens, 0)
+            self.assertIsNone(result.attempts[0].output_tokens)
+            self.assertEqual(result.attempts[0].input_token_source, "provider_reported")
+            self.assertIsNone(result.attempts[0].output_token_source)
+            self.assertEqual(server.requests[0].body["max_completion_tokens"], 17)
+            self.assertEqual(server.requests[0].body["temperature"], 0.25)
+            self.assertEqual(len(server.requests), 1)
+
+    def test_provider_failure_is_sanitized_and_not_replayed(self):
+        with ProtocolDouble([Response(500, {"error": {"message": "synthetic-key"}}),
+                             Response(200, completion())]) as server:
+            result = self.execute(server, retry_allowance=2)
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.failure.category, "provider")
+            self.assertEqual(len(result.attempts), 1)
+            self.assertEqual(len(server.requests), 1)
+            self.assertNotIn("synthetic-key", repr(result))
+
+    def test_absent_usage_remains_unknown(self):
+        with ProtocolDouble([Response(200, completion())]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertIsNone(result.attempts[0].input_tokens)
+            self.assertIsNone(result.attempts[0].input_token_source)
+
+    def test_setup_failure_does_not_create_a_provider_attempt(self):
+        async def run():
+            from execit._openai import execute_once
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello"),), "key-ref", ())
+            with patch("execit._openai.httpx2.AsyncClient", side_effect=RuntimeError("secret")):
+                result = await execute_once(request, "synthetic-key")
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.attempts, ())
+            self.assertNotIn("secret", repr(result))
+        asyncio.run(run())
+
+    def test_authentication_failure_is_not_replayed(self):
+        with ProtocolDouble([Response(401, {"error": {"message": "synthetic-key"}})]) as server:
+            result = self.execute(server, retry_allowance=2)
+            self.assertEqual(result.failure.category, "authentication")
+            self.assertEqual(len(server.requests), 1)
+            self.assertNotIn("synthetic-key", repr(result))
+
+    def test_provider_identity_echoing_credential_is_not_exposed(self):
+        payload = completion()
+        payload["id"] = "synthetic-key"
+        payload["model"] = "synthetic-key"
+        with ProtocolDouble([Response(200, payload)]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertNotIn("synthetic-key", repr(result))
+            self.assertIsNone(result.reported_model)
+            self.assertIsNone(result.response_id)
+
+    def test_conflicting_stream_identities_are_retained_without_selecting_one(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "model-one", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "one"}, "finish_reason": None}]},
+            {"id": "response-2", "object": "chat.completion.chunk", "created": 123,
+             "model": "model-two", "choices": [{"index": 0, "delta": {"content": "two"}, "finish_reason": None}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames) + b"data: [DONE]\n\n"
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            self.assertEqual(result.status, "completed")
+            self.assertIsNone(result.reported_model)
+            self.assertIsNone(result.response_id)
+            self.assertEqual(result.attempts[0].identity_observations,
+                             (("model-one", "response-1"), ("model-two", "response-2")))
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_execution_handle_uses_adapter_and_retains_result(self):
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key",
+                               _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertIs(result, handle.report)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.content, "hello")
+            self.assertEqual(result.attempts[0].input_tokens, 3)
+            self.assertEqual(result.reported_model, "reported-model")
+            self.assertIsNone(result.failure)
+        with ProtocolDouble([Response(200, completion({"prompt_tokens": 3}))]) as server:
+            asyncio.run(run(server))
+            self.assertEqual(len(server.requests), 1)
+
+    def test_sink_receives_evidence_without_generated_content(self):
+        async def run(server):
+            reports = []
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key",
+                               sink=reports.append, _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertEqual(result.content, "hello")
+            self.assertEqual(len(reports), 1)
+            self.assertIsNone(reports[0].content)
+            self.assertEqual(reports[0].attempts, result.attempts)
+        with ProtocolDouble([Response(200, completion())]) as server:
+            asyncio.run(run(server))
+
+    def test_stream_reports_ordered_text_and_reasoning(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "think"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames) + b"data: [DONE]\n\n"
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            events = []
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                               on_event=events.append, _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertEqual(result.status, "completed")
+            self.assertEqual([(e.kind, e.text) for e in events], [("reasoning", "think"), ("content", "hello")])
+            self.assertEqual(result.content, "hello")
+            self.assertEqual(result.attempts[0].input_tokens, 3)
+            self.assertEqual(result.attempts[0].stream_state, "completed")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_interrupted_stream_retains_observed_text_and_usage(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "partial"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                               _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.content, "partial")
+            self.assertEqual(result.attempts[0].input_tokens, 3)
+            self.assertEqual(result.attempts[0].output_tokens, 0)
+            self.assertEqual(result.attempts[0].stream_state, "interrupted")
+            self.assertEqual(result.attempts[0].reported_model, "reported-model")
+            self.assertEqual(result.attempts[0].response_id, "response-1")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"}, interrupt=True)]) as server:
+            asyncio.run(run(server))
+
+    def test_cancelled_stream_retains_observations_before_propagating(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "first"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"content": "second"}, "finish_reason": None}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+        async def run(server):
+            observed = asyncio.Event()
+            def callback(event):
+                if event.text == "second":
+                    observed.set()
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                               on_event=callback, _transport=LoopbackTransport(server.url + "/v1"))
+            task = asyncio.create_task(handle.run())
+            await asyncio.wait_for(observed.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(handle.report.content, "firstsecond")
+            self.assertEqual(handle.report.attempts[0].input_tokens, 3)
+            self.assertEqual(handle.report.attempts[0].output_tokens, 0)
+            self.assertEqual(handle.report.attempts[0].stream_state, "interrupted")
+            self.assertEqual(handle.report.input_token_completeness, "partial")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"}, hold_after_body=True)]) as server:
+            asyncio.run(run(server))
+
+    def test_timed_out_stream_retains_observations(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": "partial"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {"content": " output"}, "finish_reason": None}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+        async def run(server):
+            import execit._openai
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", (), timeout=1)
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                               _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.failure.message, "Execution timed out")
+            self.assertEqual(result.content, "partial output")
+            self.assertEqual(result.attempts[0].input_tokens, 3)
+            self.assertEqual(result.attempts[0].stream_state, "interrupted")
+            self.assertEqual(result.input_token_completeness, "partial")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"}, hold_after_body=True)]) as server:
+            asyncio.run(run(server))
+
+    def test_conflicting_usage_frames_are_preserved_without_selecting_a_count(self):
+        def usage_frame(count):
+            return {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                    "model": "reported-model", "choices": [],
+                    "usage": {"prompt_tokens": count, "completion_tokens": 1, "total_tokens": count + 1}}
+        first = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "content": "hello"}, "finish_reason": None}]}
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode()
+                        for frame in (first, usage_frame(5), usage_frame(3))) + b"data: [DONE]\n\n"
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            attempt = result.attempts[0]
+            self.assertEqual(attempt.usage_observations, ((5, 1, 6), (3, 1, 4)))
+            self.assertIsNone(attempt.input_tokens)
+            self.assertEqual(attempt.output_tokens, 1)
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_differing_increasing_usage_frames_are_not_assumed_cumulative(self):
+        from execit._openai import _latest_counters
+        self.assertEqual(_latest_counters(((3, 1, 4), (5, 1, 6))), (None, 1, None))
+
+    def test_stream_callback_failure_is_sanitized_and_retains_report(self):
+        frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "content": "hello"}, "finish_reason": None}]}
+        wire = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode()
+        async def run(server):
+            from execit import CallbackError
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            def callback(event):
+                raise ValueError("callback secret")
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                               on_event=callback, _transport=LoopbackTransport(server.url + "/v1"))
+            with self.assertRaises(CallbackError) as caught:
+                await handle.run()
+            self.assertIsNone(caught.exception.__context__)
+            self.assertNotIn("callback secret", "".join(traceback.format_exception(caught.exception)))
+            self.assertEqual(handle.report.failure.category, "callback")
+            self.assertEqual(len(handle.report.attempts), 1)
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_stream_does_not_silently_discard_tool_calls(self):
+        frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call-1",
+                           "type": "function", "function": {"name": "tool", "arguments": "{}"}}]},
+                 "finish_reason": None}]}
+        wire = ("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode()
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.failure.category, "unsupported")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_timeout_after_dispatch_retains_failed_attempt(self):
+        async def run(server):
+            import execit._openai  # Exclude backend import from the dispatch scenario.
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", (), timeout=1)
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key",
+                               _transport=LoopbackTransport(server.url + "/v1"))
+            result = await handle.run()
+            self.assertTrue(server.request_received.is_set())
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(len(result.attempts), 1)
+            self.assertEqual(result.attempts[0].outcome, "failed")
+            self.assertIsNone(result.attempts[0].input_tokens)
+        with ProtocolDouble([Response(200, completion(), hold=True)]) as server:
+            asyncio.run(run(server))
+
+    def test_cancellation_after_dispatch_propagates_with_report(self):
+        async def run(server):
+            def failing_sink(report):
+                raise ValueError("sink secret")
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            handle = Execution(request, credential_resolver=lambda ref: "synthetic-key",
+                               sink=failing_sink,
+                               _transport=LoopbackTransport(server.url + "/v1"))
+            task = asyncio.create_task(handle.run())
+            self.assertTrue(await asyncio.to_thread(server.request_received.wait, 5))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(handle.report.status, "cancelled")
+            self.assertEqual(handle.report.failure.category, "cancelled")
+            self.assertEqual(len(handle.report.attempts), 1)
+            self.assertEqual(handle.report.attempts[0].outcome, "cancelled")
+            self.assertEqual(handle.sink_state, "failed")
+            self.assertNotIn("sink secret", repr(handle.report))
+        with ProtocolDouble([Response(200, completion(), hold=True)]) as server:
+            asyncio.run(run(server))

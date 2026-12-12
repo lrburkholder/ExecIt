@@ -1,0 +1,91 @@
+"""Request boundary for the initial OpenAI Chat Completions target."""
+
+from dataclasses import dataclass
+import math
+
+
+@dataclass(frozen=True)
+class Target:
+    provider: str
+    model: str
+    endpoint: str | None = None
+
+
+@dataclass(frozen=True)
+class Message:
+    role: str
+    content: str
+
+
+@dataclass(frozen=True)
+class Generation:
+    max_output_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+
+
+@dataclass(frozen=True)
+class Request:
+    request_id: str
+    target: Target
+    messages: tuple[Message, ...]
+    credential: str | None
+    constraints: tuple
+    generation: Generation = Generation()
+    retry_allowance: int = 1
+    timeout: float = 30
+    cleanup_timeout: float = 5
+
+
+@dataclass(frozen=True)
+class Failure:
+    category: str
+    message: str
+    phase: str = "preflight"
+    retryability: str = "no"
+
+
+def _positive(value):
+    if type(value) not in (int, float) or value <= 0:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def preflight(request: Request) -> Failure | None:
+    """Validate without resolving credentials or initiating a request."""
+    def fail(category):
+        return Failure(category, "Request failed preflight")
+
+    if not isinstance(request.target, Target) or request.target.provider != "openai" or request.target.endpoint is not None:
+        return fail("unsupported")
+    if not isinstance(request.target.model, str) or not request.target.model:
+        return fail("configuration")
+    if not isinstance(request.request_id, str) or not request.request_id:
+        return fail("configuration")
+    if not isinstance(request.credential, str) or not request.credential:
+        return fail("configuration")
+    if type(request.retry_allowance) is not int or request.retry_allowance < 0:
+        return fail("configuration")
+    if not _positive(request.timeout) or not _positive(request.cleanup_timeout):
+        return fail("configuration")
+    if not isinstance(request.constraints, tuple):
+        return fail("configuration")
+    if request.constraints:
+        return fail("constraint")
+    if not isinstance(request.messages, tuple) or not request.messages:
+        return fail("unsupported")
+    if any(not isinstance(m, Message) or m.role not in ("system", "user", "assistant")
+           or not isinstance(m.content, str) for m in request.messages):
+        return fail("unsupported")
+    generation = request.generation
+    if not isinstance(generation, Generation):
+        return fail("unsupported")
+    if generation.max_output_tokens is not None and (type(generation.max_output_tokens) is not int or generation.max_output_tokens < 1):
+        return fail("configuration")
+    for value, upper in ((generation.temperature, 2), (generation.top_p, 1)):
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= upper or not math.isfinite(value)):
+            return fail("configuration")
+    return None
