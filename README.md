@@ -67,15 +67,17 @@ async def main():
 asyncio.run(main())
 ```
 
-For streaming, pass `stream=True` and an `on_event` callback to `Execution`;
-events carry `kind` (`content` or `reasoning`) and `text`. Synchronous
+For streaming, pass `stream=True` and an `on_event` callback to `Execution`.
+Content and reasoning `StreamEvent` values carry `kind` and `text`; a final
+`TerminalEvent` has `kind="terminal"` and carries the `result`. Synchronous
 callbacks run in a worker thread; asynchronous callbacks run on the event loop.
-ExecIt waits for each callback before delivering the next event. The final result is
-returned by `run()` and retained on the handle. Callback failures raise
-`CallbackError`; cancellation propagates after local cleanup. The retained
-report remains available on the handle. A sink may receive evidence without
-generated content. A callback that continues after cancellation can be marked
-as incomplete cleanup; synchronous worker threads cannot be forcibly stopped.
+ExecIt waits for each callback before delivering the next event. The final result
+is also returned by `run()` and retained on the handle. Callback failures raise
+`CallbackError`; cancellation propagates after local cleanup. In those exceptional
+cases, or when cleanup prevents terminal delivery, the retained report is available
+on the handle. A sink may receive evidence without generated content. A callback
+that continues after cancellation can be marked as incomplete cleanup;
+synchronous worker threads cannot be forcibly stopped.
 
 The provider's finish reason is separate from execution status and may be
 unknown. Unknown usage or cost stays unknown, rather than becoming zero. The current

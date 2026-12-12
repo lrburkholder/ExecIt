@@ -39,6 +39,22 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(resolved, [])
         asyncio.run(run())
 
+    def test_stream_preflight_with_invalid_timeout_retains_configuration_failure(self):
+        async def run():
+            from execit import TerminalEvent
+            events, resolved = [], []
+            handle = Execution(make_request(timeout=0), credential_resolver=lambda ref: resolved.append(ref),
+                               stream=True, on_event=events.append)
+            result = await handle.run()
+            self.assertEqual(result.failure.category, "configuration")
+            self.assertEqual(result.failure.phase, "preflight")
+            self.assertEqual(result.attempts, ())
+            self.assertEqual(resolved, [])
+            self.assertEqual(len(events), 1)
+            self.assertIsInstance(events[0], TerminalEvent)
+            self.assertIs(events[0].result, result)
+        asyncio.run(run())
+
     def test_sink_failure_does_not_replace_report(self):
         def sink(report):
             raise ValueError("secret")
@@ -108,19 +124,26 @@ class ExecutionTests(unittest.TestCase):
     def test_resolver_ignoring_cancellation_obeys_cleanup_budget(self):
         async def run():
             release = asyncio.Event()
+            finished = asyncio.Event()
             async def resolver(reference):
                 try:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     await release.wait()
+                    finished.set()
                     return "secret"
             handle = Execution(make_request(timeout=0.02, cleanup_timeout=0.02), credential_resolver=resolver)
             try:
-                result = await asyncio.wait_for(handle.run(), timeout=0.5)
-                self.assertEqual(result.status, "failed")
-                self.assertEqual(result.failure.message, "Execution timed out")
-                self.assertEqual(result.attempts, ())
-                self.assertTrue(handle.cleanup_incomplete)
+                with patch("execit.execution._run_adapter", new=AsyncMock()) as adapter:
+                    result = await asyncio.wait_for(handle.run(), timeout=0.5)
+                    self.assertEqual(result.status, "failed")
+                    self.assertEqual(result.failure.message, "Execution timed out")
+                    self.assertEqual(result.attempts, ())
+                    self.assertTrue(handle.cleanup_incomplete)
+                    release.set()
+                    await asyncio.wait_for(finished.wait(), 0.5)
+                    await asyncio.sleep(0)
+                    adapter.assert_not_awaited()
             finally:
                 release.set()
                 await asyncio.sleep(0)

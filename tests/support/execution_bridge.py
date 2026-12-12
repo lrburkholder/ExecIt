@@ -7,7 +7,7 @@ import os
 import traceback
 from unittest.mock import patch
 
-from execit import CallbackError, Execution, Generation, Message, Request, Target
+from execit import CallbackError, Execution, Generation, Message, Request, Target, TerminalEvent
 import execit._openai  # Load the installed backend before timing an execution.
 from support.bridge_transport import LoopbackTransport
 
@@ -67,6 +67,7 @@ def execute(base_url, **options):
             report = handle.report
             attempts = report.attempts
             last = attempts[-1] if attempts else None
+            terminal_events = [event for event in events if isinstance(event, TerminalEvent)]
             return {
                 "status": report.status, "failure_category": report.failure.category if report.failure else None,
                 "failure_detail": report.failure.detail if report.failure else None,
@@ -83,6 +84,8 @@ def execute(base_url, **options):
                 "backoff_delays": handle.backoff_delays,
                 "content_deltas": [event.text for event in events if event.kind == "content"],
                 "reasoning_deltas": [event.text for event in events if event.kind == "reasoning"],
+                "terminal_count": len(terminal_events),
+                "terminal_matches_result": len(terminal_events) == 1 and terminal_events[0].result is report,
                 "cost": report.cost, "credential_resolved": bool(resolved),
                 "raised_error": raised_error, "exception_context": exception_context,
                 "exception_text": exception_text, "sink_state": handle.sink_state,

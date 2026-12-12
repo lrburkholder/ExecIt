@@ -13,15 +13,17 @@ The implementation has been exercised on Windows with Python 3.14.6 and those
 installed versions. This does not establish compatibility with every Python
 3.14 patch, other operating systems, authenticated inference, or a wider
 backend range. Those claims require separate qualification. The source and
-wheel can be built from the repository's `pyproject.toml`; a wheel was
-installed without dependencies into a separate virtual environment and its
-public module was imported outside the checkout. That verifies the standalone
-package import, not dependency resolution or an installed provider request.
+wheel can be built from the repository's `pyproject.toml`. On 2026-12-12 a
+wheel and its declared dependencies were installed in a clean virtual
+environment; an isolated process outside the checkout imported the installed
+package and exercised the installed adapter with a mock transport. The
+environment did not have Battalion installed. This does not establish
+authenticated provider behavior or support on other platforms.
 
 ## Current public boundary
 
 `execit` exports `Request`, `Target`, `Message`, `Generation`, `Execution`,
-`Result`, `Failure`, `CallbackError`, `StreamEvent`, `Attempt`, and the evidence types. Construct an
+`Result`, `Failure`, `CallbackError`, `StreamEvent`, `TerminalEvent`, `Attempt`, and the evidence types. Construct an
 `Execution` with a request and credential resolver, then await its single-use
 `run()` method. The resolver receives the request's opaque credential reference.
 The selected target is the standard OpenAI Chat Completions endpoint; custom
@@ -34,7 +36,12 @@ than being silently discarded.
 `stream=True` enables synchronous or asynchronous `on_event` callbacks for
 ordered `content` and `reasoning` text deltas. Synchronous callbacks run in a
 worker thread; asynchronous callbacks run on the event loop. Each callback
-finishes before the next event is delivered. A callback failure raises `CallbackError` after
+finishes before the next event is delivered. Normal completion and ordinary
+stream failure deliver one `TerminalEvent` carrying the retained `Result` before
+the evidence sink. After an execution timeout, terminal delivery uses the
+remaining cleanup budget only when it is safe to do so. Cancellation, callback
+failure, or incomplete cleanup can leave no terminal event; inspect the retained
+handle report in those cases. A callback failure raises `CallbackError` after
 the report is retained. A clean EOF without a provider finish reason or a
 complete SSE `[DONE]` event is reported as interrupted, retaining observed
 partial output and usage. The handle's `report` is retained before an optional
@@ -83,7 +90,9 @@ versions, injected transports, connect timeouts, HTTP responses, read or write
 failures and streams that have started are not qualified for replay. A
 `Retry-After` header does not by itself establish non-execution. Eligible
 retries use bounded full-jitter backoff within the overall deadline; this does
-not claim parity with Battalion's broader retries.
+not claim parity with Battalion's broader retries. Neither eligible case has
+an HTTP response, so there is currently no applicable `Retry-After` delay to
+honor. A future response-based retry case must qualify and test that delay.
 
 ## Credential-free checks on 2026-12-11
 
@@ -127,3 +136,39 @@ expiry and cancellation during a deliberately blocked backend import; they
 verify that the report has no invented provider attempt and marks unfinished
 loader cleanup. This is synthetic evidence and does not establish guarantees
 about arbitrary native code that does not release the Python interpreter lock.
+
+On 2026-12-12, an sdist and wheel were built from the uncommitted `EXE-014`
+working tree based on `850e606`. The wheel's SHA-256 was
+`45a306e8b6d67161370ecb43eb58728c47de089c13d65dc5316484c80d948024`.
+The wheel and declared dependencies were installed with pip into a new Python
+3.14.6 virtual environment on Windows 11 build 26300; `pip check` passed.
+The [installed distribution versions](../qualification/exe014/install-freeze.txt)
+are an environment snapshot, not a lockfile. A `-I` process from outside the
+checkout imported `execit` from that environment's site-packages, confirmed
+Battalion was absent and completed a synthetic request through a mock transport.
+With `PYTHONPATH` removed, the installed-package contract gate passed 22 tests.
+The bridge-enabled full suite passed 106 tests with Python's `-P` safe-path
+option, which prevents the checkout from shadowing the installed package.
+These are installed and synthetic observations; they do not qualify live
+authentication, TLS, or untested combinations. The tested source had
+uncommitted changes, so the base commit alone does not reproduce the wheel.
+After adding the sink-outcome regressions, the same installed wheel passed
+108 bridge-enabled tests with `-P`; no tests were skipped.
+
+### EXE-004 scenarios exercised against the installed ExecIt adapter
+
+The installed-package suite covers the applicable initial OpenAI target with
+synthetic responses; the earlier EXE-004 prototype suite remains separate.
+
+| Scenario | Actual-adapter evidence |
+| --- | --- |
+| Explicit target, ordered messages and settings | `test_multiturn_messages_and_generation_settings_preserve_order` and the direct-contract target and omitted-setting cases. |
+| Reported identity and token usage | Adapter and direct-contract cases for reported identity, missing and zero counters, partial usage and conflicting stream observations. |
+| Streaming and reasoning | Direct-contract streaming case and adapter cases for ordered events, a terminal result, interrupted streams and partial evidence. |
+| Retry and HTTP failure handling | Direct-contract allowance and no-replay cases, typed failure cases, and the confined refused-connection and retry-to-success experiments. HTTP `Retry-After` alone is not treated as proof of non-execution. |
+| Credentials, constraints and disclosure | Direct-contract preflight, endpoint and redirect cases; synthetic DEBUG-log checks; sanitized callback and provider failure tests. |
+| Deadline, cancellation and cleanup | Direct-contract timeout and cancellation cases and adapter tests for interrupted callbacks, sink failure and sink timeout. |
+| Cost | Tests confirm missing cost remains unknown; this adapter does not calculate the EXE-004 prototype's price estimate. |
+
+The direct-contract gate and these adapter tests are credential-free and do not
+demonstrate authenticated provider parity, invoices, or Battalion migration.

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .request import Failure, Target, _positive, preflight
 from .evidence import Attempt, BackendIdentity, CostEvidence, RequestedIdentity, summarize_tokens
+from .events import TerminalEvent
 
 
 class CallbackError(Exception):
@@ -148,16 +149,17 @@ class Execution:
             if not import_finished.is_set():
                 self.cleanup_incomplete = True
 
-        async def dispatch_event(event):
-            if abandoned or self.on_event is None:
+        async def dispatch_event(event, *, allow_after_stop=False):
+            if (abandoned and not allow_after_stop) or self.on_event is None:
                 return
+            delivery_active = True
             async def invoke_callback():
                 if inspect.iscoroutinefunction(self.on_event):
                     await self.on_event(event)
                     return
                 def invoke_sync():
                     try:
-                        if not abandoned:
+                        if delivery_active and (not abandoned or allow_after_stop):
                             return self.on_event(event)
                     finally:
                         callback_finished.set()
@@ -169,6 +171,7 @@ class Execution:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
+                delivery_active = False
                 task.cancel()
                 await asyncio.sleep(0)
                 if not task.done():
@@ -295,6 +298,42 @@ class Execution:
                              response_id=attempt_result.response_id if attempt_result is not None else None,
                              backend=attempt_result.backend if attempt_result is not None else None,
                              finish_reason=attempt_result.finish_reason if attempt_result is not None else None)
+        # Cancellation and callback failure propagate with the retained report;
+        # ordinary stream results have one final event before sink delivery.
+        terminal_after_timeout = (abandoned and failure is not None and failure.detail == "timeout"
+                                  and not self.cleanup_incomplete)
+        if self.stream and self.on_event is not None and not cancelled and (not abandoned or terminal_after_timeout) and (
+                failure is None or failure.category != "callback"):
+            terminal_in_cleanup = terminal_after_timeout or not _positive(self.request.timeout)
+            if terminal_in_cleanup:
+                begin_cleanup()
+                remaining = max(0, cleanup_deadline - time.monotonic())
+            else:
+                remaining = self.request.timeout - (time.monotonic() - monotonic_started)
+            if remaining <= 0:
+                if not terminal_in_cleanup:
+                    failure = Failure("provider", "Execution timed out", phase="callback", detail="timeout")
+                    self.report = replace(self.report, status="failed", failure=failure)
+            else:
+                terminal_task = asyncio.create_task(dispatch_event(TerminalEvent(self.report),
+                                                                   allow_after_stop=terminal_after_timeout))
+                try:
+                    done, _ = await asyncio.wait({terminal_task}, timeout=remaining)
+                    if not done:
+                        await stop_adapter(terminal_task)
+                        if not terminal_in_cleanup:
+                            failure = Failure("provider", "Execution timed out", phase="callback", detail="timeout")
+                            self.report = replace(self.report, status="failed", failure=failure)
+                    else:
+                        terminal_task.result()
+                except asyncio.CancelledError:
+                    await stop_adapter(terminal_task)
+                    cancelled = True
+                    failure = Failure("cancelled", "Execution cancelled", phase="callback")
+                    self.report = replace(self.report, status="cancelled", failure=failure)
+                except Exception:
+                    failure = Failure("callback", "Stream callback failed", phase="callback")
+                    self.report = replace(self.report, status="failed", failure=failure)
         begin_cleanup()
         if self.sink is not None:
             async def deliver():

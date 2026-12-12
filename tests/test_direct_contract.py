@@ -226,6 +226,8 @@ class DirectContractTests(unittest.TestCase):
             self.assertEqual(result["content"], "hello")
             self.assertEqual(result["content_deltas"], ["hello"])
             self.assertEqual(result["reasoning_deltas"], ["think"])
+            self.assertEqual(result["terminal_count"], 1)
+            self.assertTrue(result["terminal_matches_result"])
             self.assertEqual(result["input_tokens"], 3)
             self.assertEqual(result["output_tokens"], 2)
             self.assertEqual(result["attempt_count"], 1)
