@@ -6,13 +6,16 @@ The transport parameter is a private test seam, not a supported endpoint API.
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import asyncio
+import inspect
+from json import JSONDecodeError
 import re
 from importlib.metadata import PackageNotFoundError, version
 
 import httpx2
 from openai import AsyncOpenAI
 from pydantic_ai import direct
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import (ModelAPIError, ModelConnectionError, ModelHTTPError, ModelInvalidResponseError,
+                                    ModelQuotaExceededError, ModelRateLimitError, ModelTimeoutError)
 from pydantic_ai.messages import (ModelRequest, ModelResponse, SystemPromptPart,
                                  TextPart, UserPromptPart, ThinkingPart, PartStartEvent,
                                  PartDeltaEvent, TextPartDelta, ThinkingPartDelta)
@@ -210,6 +213,18 @@ def _agreed_finish_reason(observations):
     return next(iter(values)) if len(values) == 1 else None
 
 
+def _qualified_connect_failure(exc, *, owned_transport, streamed, backend_version):
+    """Recognize the pinned backend's documented pre-send connect failure."""
+    if (not owned_transport or streamed is not None or exc.in_stream or
+            isinstance(exc, ModelTimeoutError) or exc.phase != "connect" or backend_version != "2.79.0"):
+        return False
+    try:
+        return (version("openai") == "3.65.0" and version("httpx2") == "2.18.0"
+                and version("httpcore2") == "2.18.0")
+    except PackageNotFoundError:
+        return False
+
+
 class _ObservedModel(OpenAIChatModel):
     observed_usage = None
 
@@ -239,6 +254,7 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
     content_parts = []
     callback_failed = False
     before_send = False
+    owned_transport = transport is None
     tracker = _SSECompletionTracker() if stream else None
     try:
         backend_version = version("pydantic-ai-slim")
@@ -259,7 +275,6 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                             ("top_p", request.generation.top_p)):
             if value is not None:
                 settings[name] = value
-        owned_transport = transport is None
         client_transport = _TrackingTransport(
             transport if transport is not None else httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
             owned=owned_transport, tracker=tracker)
@@ -290,7 +305,9 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                                     content_parts.append(text)
                                 if on_event is not None:
                                     try:
-                                        on_event(StreamEvent(kind, text))
+                                        callback_result = on_event(StreamEvent(kind, text))
+                                        if inspect.isawaitable(callback_result):
+                                            await callback_result
                                     except Exception:
                                         callback_failed = True
                                         break
@@ -320,13 +337,39 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                                          reported_model=reported_model, response_id=response_id, backend=backend,
                                          finish_reason=finish_reason))
         raise
+    except ModelQuotaExceededError:
+        failure = Failure("provider", "Provider request failed", phase="provider", detail="quota")
+    except ModelRateLimitError:
+        failure = Failure("provider", "Provider request failed", phase="provider", retryability="unknown",
+                          detail="rate_limit")
     except ModelHTTPError as exc:
         category = "authentication" if exc.status_code in (401, 403) else "provider"
-        failure = Failure(category, "Provider request failed", phase="provider")
+        detail = ("authentication" if category == "authentication" else
+                  "rate_limit" if exc.status_code == 429 else
+                  "timeout" if exc.status_code == 408 else
+                  "server" if 500 <= exc.status_code <= 599 else "rejected")
+        retryability = "unknown" if detail in ("rate_limit", "server", "timeout") else "no"
+        failure = Failure(category, "Provider request failed", phase="provider", retryability=retryability,
+                          detail=detail)
+    except ModelInvalidResponseError:
+        failure = Failure("provider", "Provider response was invalid", phase="provider", detail="invalid_response")
+    except ModelConnectionError as exc:
+        before_send = initiated and (is_before_send(exc) or _qualified_connect_failure(
+            exc, owned_transport=owned_transport, streamed=streamed, backend_version=backend_version))
+        detail = "timeout" if isinstance(exc, ModelTimeoutError) else "connection"
+        phase = exc.phase if exc.phase in ("pool", "connect", "write", "read") else None
+        failure = Failure("provider", "Provider request failed", phase="provider",
+                          retryability="yes" if before_send else "unknown", detail=detail,
+                          transport_phase=phase)
+    except ModelAPIError as exc:
+        if isinstance(exc.__cause__, JSONDecodeError):
+            failure = Failure("provider", "Provider response was invalid", phase="provider", detail="invalid_response")
+        else:
+            failure = Failure("provider", "Provider request failed", phase="provider", retryability="unknown")
     except _UnsupportedResponse:
         failure = Failure("unsupported", "Unsupported response", phase="provider")
     except _IncompleteStream:
-        failure = Failure("provider", "Stream ended before completion", phase="provider")
+        failure = Failure("provider", "Stream ended before completion", phase="provider", detail="incomplete_stream")
     except Exception as exc:
         before_send = initiated and is_before_send(exc)
         failure = Failure("provider", "Provider request failed", phase="provider",

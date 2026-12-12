@@ -43,6 +43,8 @@ class Failure:
     message: str
     phase: str = "preflight"
     retryability: str = "no"
+    detail: str | None = None
+    transport_phase: str | None = None
 
 
 def _positive(value):

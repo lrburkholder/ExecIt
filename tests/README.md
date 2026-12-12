@@ -10,18 +10,19 @@ A **protocol double** is a controlled local HTTP peer. `test_protocol_double.py`
 the bridge. It accepts only a numeric `127.0.0.1` HTTP endpoint and forwards
 only the standard OpenAI Chat Completions request to that endpoint. It can
 inject a `BeforeSendFailure` before opening a connection. The execution
-adapter still needs to qualify how it recognizes this failure through the
-backend; this transport alone does not establish retry eligibility. Its tests
+adapter verifies the marker through the backend; this transport alone does not
+establish real connection behavior. Its tests
 require `httpx2` and can be run with the EXE-004 qualification environment:
 `.exe004-pydantic/Scripts/python.exe -B -m unittest discover -s tests -p test_bridge_transport.py -v`.
 `support.execution_bridge` covers streaming, non-streaming, and injected
 before-send failures. It loads the backend before starting the execution
-deadline. The before-send marker is only emitted by the test transport: no
-ordinary HTTP response or generic connection error is currently qualified for
-automatic retry. Consequently a `Retry-After` response is not replayed, even
-when a retry allowance remains. Eligible test failures use full-jitter backoff
+deadline. A separate refused-loopback test exercises the owned HTTPX2 transport
+path and the pinned backend's pre-send `connect` phase. Ordinary HTTP responses,
+ambiguous connection errors and injected transports remain ineligible for
+production retry. Consequently a `Retry-After` response is not replayed merely
+because a retry allowance remains. Eligible failures use full-jitter backoff
 between zero and `min(0.25 * 2 ** (attempt - 1), 5)` seconds, bounded by the
-overall deadline. These tests do not establish production retry eligibility.
+overall deadline. See the implementation status for the exact version limits.
 
 EXE-014 must provide a test-only importable module, set `EXECIT_TEST_ADAPTER` to its module name, and run `python -B tests/run_contract.py` as the implementation gate. The gate fails if the bridge is missing, cannot be imported, or any contract test is skipped. Its synchronous `execute(base_url, **options)` creates and runs a real ExecIt execution, then returns a normalized dictionary described below. `base_url` is injected through a **test-only transport seam**, not the public target or an environment endpoint override; the seam must route all network traffic to the supplied local double and reject any external connection. The bridge must not implement execution semantics, invent evidence, or derive observations from the double's recorded requests. It only constructs inputs, invokes the implementation and translates its actual result and events.
 

@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import unittest
 from threading import Event
 from dataclasses import dataclass
@@ -83,7 +84,7 @@ class ExecutionTests(unittest.TestCase):
     def test_adapter_ignoring_cancellation_does_not_block_cleanup_budget(self):
         async def run():
             release = asyncio.Event()
-            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
+            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished):
                 from datetime import datetime, timezone
                 on_attempt(datetime.now(timezone.utc))
                 try:
@@ -145,14 +146,14 @@ class ExecutionTests(unittest.TestCase):
             release = asyncio.Event()
             finished = asyncio.Event()
             delivered = []
-            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
+            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished):
                 from datetime import datetime, timezone
                 on_attempt(datetime.now(timezone.utc))
                 try:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     await release.wait()
-                    on_event("late")
+                    await on_event("late")
                     finished.set()
                     raise
             handle = Execution(make_request(timeout=0.02, cleanup_timeout=0.02),
@@ -198,7 +199,7 @@ class ExecutionTests(unittest.TestCase):
     def test_unexpected_adapter_failure_preserves_initiated_attempt(self):
         async def run():
             from datetime import datetime, timezone
-            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
+            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished):
                 on_attempt(datetime.now(timezone.utc))
                 raise RuntimeError("adapter secret")
             handle = Execution(make_request(), credential_resolver=lambda ref: "secret")
@@ -223,6 +224,59 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(result.failure.phase, "backend")
             self.assertEqual(result.attempts, ())
             self.assertNotIn("backend secret", repr(result))
+        asyncio.run(run())
+
+    def test_slow_backend_import_obeys_deadline_and_preserves_report(self):
+        entered, release = Event(), Event()
+        original_import = builtins.__import__
+        def blocking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "_openai" and level == 1 and globals and globals.get("__package__") == "execit":
+                entered.set()
+                release.wait(0.8)
+                raise ImportError("synthetic import secret")
+            return original_import(name, globals, locals, fromlist, level)
+        async def run():
+            handle = Execution(make_request(timeout=0.05, cleanup_timeout=0.05),
+                               credential_resolver=lambda ref: "secret")
+            try:
+                with patch("builtins.__import__", new=blocking_import):
+                    result = await handle.run()
+                self.assertTrue(entered.is_set())
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.failure.detail, "timeout")
+                self.assertEqual(result.failure.phase, "backend")
+                self.assertEqual(result.attempts, ())
+                self.assertTrue(handle.cleanup_incomplete)
+                self.assertNotIn("synthetic import secret", repr(result))
+            finally:
+                release.set()
+        asyncio.run(run())
+
+    def test_cancellation_during_backend_import_retains_report_without_attempt(self):
+        entered, release = Event(), Event()
+        original_import = builtins.__import__
+        def blocking_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "_openai" and level == 1 and globals and globals.get("__package__") == "execit":
+                entered.set()
+                release.wait(3)
+                raise ImportError("synthetic import secret")
+            return original_import(name, globals, locals, fromlist, level)
+        async def run():
+            handle = Execution(make_request(cleanup_timeout=0.05), credential_resolver=lambda ref: "secret")
+            try:
+                with patch("builtins.__import__", new=blocking_import):
+                    task = asyncio.create_task(handle.run())
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertEqual(handle.report.status, "cancelled")
+                self.assertEqual(handle.report.failure.phase, "backend")
+                self.assertEqual(handle.report.attempts, ())
+                self.assertTrue(handle.cleanup_incomplete)
+                self.assertNotIn("synthetic import secret", repr(handle.report))
+            finally:
+                release.set()
         asyncio.run(run())
 
     def test_credential_is_resolved_once_after_preflight(self):

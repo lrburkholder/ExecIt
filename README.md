@@ -17,7 +17,7 @@ support is tracked separately in [EXE-024](https://github.com/lrburkholder/ExecI
 
 This is a pre-release implementation, not a published or qualified release.
 The development metadata currently targets Python 3.14 and pins Pydantic AI
-Slim 2.79.0, OpenAI 3.65.0 and HTTPX2 2.18.0. Synthetic tests have run on
+Slim 2.79.0, OpenAI 3.65.0, HTTPX2 2.18.0 and HTTPCore2 2.18.0. Synthetic tests have run on
 Windows with Python 3.14.6; authenticated provider behavior and other platforms
 remain unverified. The distribution name is provisional until PyPI accepts it.
 
@@ -56,7 +56,7 @@ async def main():
     result = await handle.run()
 
     if result.failure is not None:
-        print("Execution failed:", result.failure.category)
+        print("Execution failed:", result.failure.category, result.failure.detail)
         return
     print(result.content)
     print("Provider finish reason:", result.finish_reason)
@@ -68,16 +68,21 @@ asyncio.run(main())
 ```
 
 For streaming, pass `stream=True` and an `on_event` callback to `Execution`;
-events carry `kind` (`content` or `reasoning`) and `text`. The final result is
+events carry `kind` (`content` or `reasoning`) and `text`. Synchronous
+callbacks run in a worker thread; asynchronous callbacks run on the event loop.
+ExecIt waits for each callback before delivering the next event. The final result is
 returned by `run()` and retained on the handle. Callback failures raise
 `CallbackError`; cancellation propagates after local cleanup. The retained
 report remains available on the handle. A sink may receive evidence without
-generated content.
+generated content. A callback that continues after cancellation can be marked
+as incomplete cleanup; synchronous worker threads cannot be forcibly stopped.
 
 The provider's finish reason is separate from execution status and may be
 unknown. Unknown usage or cost stays unknown, rather than becoming zero. The current
-adapter does not calculate cost or qualify production failures for automatic
-retry. Local cancellation does not prove remote work or billing stopped. See
+adapter does not calculate cost. Automatic retries are limited to the narrowly
+qualified before-send connection case described in the implementation status;
+ambiguous failures are not replayed. Local cancellation does not prove remote
+work or billing stopped. See
 the [implementation status](docs/exe-014-implementation-status.md) for the
 supported subset, cleanup behavior and remaining qualification gaps.
 

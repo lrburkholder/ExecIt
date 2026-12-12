@@ -1,4 +1,9 @@
 import asyncio
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +17,28 @@ except ModuleNotFoundError as exc:
 
 from execit import Execution, Message, Request, Target
 from support.protocol_double import ProtocolDouble, Response
+
+
+def confined_transport(port, transport_class):
+    import httpx2
+
+    class ConfinedTransport(httpx2.AsyncBaseTransport):
+        def __init__(self):
+            self.inner = transport_class(retries=0, trust_env=False)
+
+        async def handle_async_request(self, request):
+            if str(request.url) != "https://api.openai.com/v1/chat/completions":
+                raise AssertionError("Unexpected external destination")
+            headers = [(key, value) for key, value in request.headers.multi_items() if key.lower() != "host"]
+            headers.append(("host", f"127.0.0.1:{port}"))
+            local = httpx2.Request(request.method, f"http://127.0.0.1:{port}/v1/chat/completions",
+                                   headers=headers, stream=request.stream, extensions=request.extensions)
+            return await self.inner.handle_async_request(local)
+
+        async def aclose(self):
+            await self.inner.aclose()
+
+    return ConfinedTransport()
 
 
 @unittest.skipUnless(LoopbackTransport, "The adapter dependencies are required")
@@ -52,6 +79,7 @@ class RetryTests(unittest.TestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
                 self.assertEqual(handle.report.status, "cancelled")
+                self.assertEqual(handle.report.failure.phase, "retry")
                 self.assertEqual(len(handle.report.attempts), 1)
                 self.assertEqual(handle.report.attempts[0].outcome, "failed")
                 self.assertEqual(server.requests, [])
@@ -75,3 +103,122 @@ class RetryTests(unittest.TestCase):
         with ProtocolDouble([Response(429, {"error": {"message": "rate limited"}}, {"Retry-After": "1"}),
                              Response(200, {})]) as server:
             asyncio.run(run(server))
+
+    def test_refused_loopback_connection_reports_phase_without_replay(self):
+        async def run(port):
+            transport = LoopbackTransport(f"http://127.0.0.1:{port}/v1")
+            handle = Execution(self.request(), credential_resolver=lambda ref: "synthetic-key", _transport=transport)
+            try:
+                result = await handle.run()
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.failure.detail, "connection")
+                self.assertEqual(result.failure.transport_phase, "connect")
+                self.assertEqual(len(result.attempts), 1)
+                self.assertEqual(handle.backoff_delays, [])
+                self.assertNotIn("synthetic-key", repr(result))
+            finally:
+                await transport.aclose()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            asyncio.run(run(sock.getsockname()[1]))
+
+    def test_owned_transport_retries_qualified_refused_connection(self):
+        import httpx2
+        original_transport = httpx2.AsyncHTTPTransport
+
+        async def run(port, allowance):
+            async def no_wait(delay):
+                return None
+            handle = Execution(replace(self.request(), retry_allowance=allowance),
+                               credential_resolver=lambda ref: "synthetic-key", _sleep=no_wait)
+            with patch("execit._openai.httpx2.AsyncHTTPTransport",
+                       side_effect=lambda **kwargs: confined_transport(port, original_transport)):
+                result = await handle.run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual([attempt.ordinal for attempt in result.attempts], list(range(1, allowance + 2)))
+            self.assertTrue(all(attempt.failure.transport_phase == "connect" for attempt in result.attempts))
+            self.assertTrue(all(attempt.failure.retryability == "yes" for attempt in result.attempts))
+            self.assertEqual(len(handle.backoff_delays), allowance)
+            self.assertTrue(all(attempt.input_tokens is None for attempt in result.attempts))
+            self.assertNotIn("synthetic-key", repr(result))
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            for allowance in (0, 1):
+                with self.subTest(allowance=allowance):
+                    asyncio.run(run(sock.getsockname()[1], allowance))
+
+    def test_only_the_qualified_connect_failure_is_eligible(self):
+        from pydantic_ai.exceptions import ModelConnectionError, ModelTimeoutError
+        from execit._openai import _qualified_connect_failure
+        connect = ModelConnectionError("model", "synthetic-secret", phase="connect")
+        with patch("execit._openai.version", side_effect=lambda name: {
+                "openai": "3.65.0", "httpx2": "2.18.0", "httpcore2": "2.18.0"}[name]):
+            def eligible(exc=connect, **changes):
+                options = dict(owned_transport=True, streamed=None, backend_version="2.79.0")
+                options.update(changes)
+                return _qualified_connect_failure(exc, **options)
+            self.assertTrue(eligible())
+            self.assertFalse(eligible(owned_transport=False))
+            self.assertFalse(eligible(streamed=object()))
+            self.assertFalse(eligible(backend_version="other"))
+            self.assertFalse(eligible(ModelConnectionError("model", "message", phase="read")))
+            self.assertFalse(eligible(ModelConnectionError("model", "message", phase="connect", in_stream=True)))
+            self.assertFalse(eligible(ModelTimeoutError("model", "message", phase="connect")))
+        with patch("execit._openai.version", return_value="unsupported"):
+            self.assertFalse(_qualified_connect_failure(connect, owned_transport=True, streamed=None,
+                                                         backend_version="2.79.0"))
+
+    def test_refused_connection_can_retry_once_to_a_successful_response(self):
+        import httpx2
+        original_transport = httpx2.AsyncHTTPTransport
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append(json.loads(body))
+                payload = {"id": "response-1", "object": "chat.completion", "created": 123,
+                           "model": "reported-model", "choices": [{"index": 0,
+                           "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+                           "usage": {"prompt_tokens": 0, "completion_tokens": 2, "total_tokens": 2}}
+                data = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler, bind_and_activate=False)
+        server.server_bind()
+        port = server.server_address[1]
+        thread = Thread(target=server.serve_forever, daemon=True)
+
+        async def run():
+            async def start_server(delay):
+                server.server_activate()
+                thread.start()
+            handle = Execution(self.request(), credential_resolver=lambda ref: "synthetic-key", _sleep=start_server)
+            with patch("execit._openai.httpx2.AsyncHTTPTransport",
+                       side_effect=lambda **kwargs: confined_transport(port, original_transport)):
+                return await handle.run()
+
+        try:
+            result = asyncio.run(run())
+            self.assertEqual(result.status, "completed")
+            self.assertEqual([attempt.outcome for attempt in result.attempts], ["failed", "completed"])
+            self.assertEqual(result.attempts[0].failure.transport_phase, "connect")
+            self.assertIsNone(result.attempts[0].input_tokens)
+            self.assertEqual(result.attempts[1].input_tokens, 0)
+            self.assertEqual(result.input_usage.value, 0)
+            self.assertEqual(result.input_usage.completeness, "partial")
+            self.assertEqual(result.input_usage.included_attempts, (2,))
+            self.assertEqual(len(requests), 1)
+        finally:
+            if thread.is_alive():
+                server.shutdown()
+                thread.join()
+            server.server_close()

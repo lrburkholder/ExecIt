@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-ai-slim[openai]==2.79.0",
     "openai==3.65.0",
     "httpx2==2.18.0",
+    "httpcore2==2.18.0",
 ]
 
 [tool.setuptools.packages.find]

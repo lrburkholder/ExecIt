@@ -69,7 +69,7 @@ def execute(base_url, **options):
             last = attempts[-1] if attempts else None
             return {
                 "status": report.status, "failure_category": report.failure.category if report.failure else None,
-                "failure_detail": "timeout" if report.failure and report.failure.message == "Execution timed out" else None,
+                "failure_detail": report.failure.detail if report.failure else None,
                 "requested_model": report.requested_target.model, "reported_model": report.reported_model,
                 "response_id": report.response_id, "content": report.content,
                 "attempt_count": len(attempts), "attempts": [

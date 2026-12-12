@@ -11,3 +11,4 @@ class InstallMetadataTests(unittest.TestCase):
         self.assertEqual(metadata["project"]["name"], "execit")
         self.assertEqual(metadata["project"]["requires-python"], ">=3.14,<3.15")
         self.assertIn("pydantic-ai-slim[openai]==2.79.0", metadata["project"]["dependencies"])
+        self.assertIn("httpcore2==2.18.0", metadata["project"]["dependencies"])

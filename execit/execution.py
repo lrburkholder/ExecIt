@@ -74,8 +74,15 @@ class Result:
         return RequestedIdentity(self.requested_target.provider, self.requested_target.model)
 
 
-async def _run_adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
-    from ._openai import execute_once
+async def _run_adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished):
+    def load_backend():
+        try:
+            from ._openai import execute_once
+            return execute_once
+        finally:
+            import_finished.set()
+    import_finished.clear()
+    execute_once = await asyncio.to_thread(load_backend)
     return await execute_once(request, credential, transport=transport, on_attempt=on_attempt,
                               stream=stream, on_event=on_event, on_interrupted=on_interrupted)
 
@@ -119,6 +126,10 @@ class Execution:
         abandoned = False
         stage = "credential"
         cleanup_deadline = None
+        callback_finished = Event()
+        callback_finished.set()
+        import_finished = Event()
+        import_finished.set()
         cleanup_budget = self.request.cleanup_timeout if _positive(self.request.cleanup_timeout) else 5
 
         def begin_cleanup():
@@ -132,10 +143,40 @@ class Execution:
             begin_cleanup()
             if not await _cancel_with_budget(task, max(0, cleanup_deadline - time.monotonic())):
                 self.cleanup_incomplete = True
+            if not callback_finished.is_set():
+                self.cleanup_incomplete = True
+            if not import_finished.is_set():
+                self.cleanup_incomplete = True
 
-        def dispatch_event(event):
-            if not abandoned and self.on_event is not None:
-                self.on_event(event)
+        async def dispatch_event(event):
+            if abandoned or self.on_event is None:
+                return
+            async def invoke_callback():
+                if inspect.iscoroutinefunction(self.on_event):
+                    await self.on_event(event)
+                    return
+                def invoke_sync():
+                    try:
+                        if not abandoned:
+                            return self.on_event(event)
+                    finally:
+                        callback_finished.set()
+                callback_finished.clear()
+                value = await asyncio.to_thread(invoke_sync)
+                if inspect.isawaitable(value):
+                    await value
+            task = asyncio.create_task(invoke_callback())
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                task.cancel()
+                await asyncio.sleep(0)
+                if not task.done():
+                    self.cleanup_incomplete = True
+                    task.add_done_callback(_consume_task_outcome)
+                else:
+                    _consume_task_outcome(task)
+                raise
 
         failure = preflight(self.request)
         if failure is None:
@@ -183,7 +224,7 @@ class Execution:
                             result = await _run_adapter(self.request, credential, self._transport,
                                                         attempt_started.append, self.stream,
                                                         dispatch_event if self.on_event is not None else None,
-                                                        interrupted.append)
+                                                        interrupted.append, import_finished)
                             if abandoned:
                                 return result
                             history.extend(replace(attempt, ordinal=ordinal) for attempt in result.attempts)
@@ -210,7 +251,8 @@ class Execution:
                 del credential
             except asyncio.CancelledError:
                 cancelled = True
-                failure = Failure("cancelled", "Execution cancelled", phase="provider" if attempt_started else "credential")
+                phase = "provider" if attempt_started else "retry" if history else stage
+                failure = Failure("cancelled", "Execution cancelled", phase=phase)
                 if interrupted:
                     attempt = replace(interrupted[0].attempts[0], ordinal=len(history) + 1)
                     attempt_result = replace(interrupted[0], attempts=(*history, attempt), failure=failure)
@@ -220,8 +262,8 @@ class Execution:
                 else:
                     timed_out_attempts = tuple(history)
             except TimeoutError:
-                failure = Failure("provider", "Execution timed out",
-                                  phase="provider" if attempt_started else "credential")
+                phase = "provider" if attempt_started else "retry" if history else stage
+                failure = Failure("provider", "Execution timed out", phase=phase, detail="timeout")
                 if interrupted:
                     attempt = replace(interrupted[0].attempts[0], ordinal=len(history) + 1, outcome="failed", failure=failure)
                     attempt_result = replace(interrupted[0], status="failed", attempts=(*history, attempt), failure=failure)
