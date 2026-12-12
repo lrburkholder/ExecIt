@@ -155,6 +155,17 @@ uncommitted changes, so the base commit alone does not reproduce the wheel.
 After adding the sink-outcome regressions, the same installed wheel passed
 108 bridge-enabled tests with `-P`; no tests were skipped.
 
+The qualification was then repeated from clean commit
+`58660b4e53e9518d410804c20284cadbe640ce62`. The rebuilt wheel's SHA-256 was
+`0c8d7de659d0276d18088c7dc371e0d1100488ad48b80da865a1f316b25d0fa7`.
+Its declared dependencies were installed into a new Python 3.14.6 virtual
+environment and `pip check` passed. An isolated process outside the checkout
+imported ExecIt from site-packages and confirmed Battalion was absent. With
+`PYTHONPATH` removed, the installed-package contract gate passed 22 tests and
+the full bridge-enabled suite passed 108 tests using `-P`; neither run skipped
+tests. These tests use synthetic and loopback traffic and do not establish
+authenticated provider or TLS behavior.
+
 ### EXE-004 scenarios exercised against the installed ExecIt adapter
 
 The installed-package suite covers the applicable initial OpenAI target with
