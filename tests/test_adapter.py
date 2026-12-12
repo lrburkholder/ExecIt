@@ -1,6 +1,8 @@
 import asyncio
 import unittest
 import json
+import io
+import logging
 import traceback
 from unittest.mock import patch
 
@@ -13,7 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     httpx2 = None
 
-from execit import Execution, Generation, Message, Request, Target
+from execit import Execution, Generation, Message, Request, StreamEvent, Target
 from support.protocol_double import ProtocolDouble, Response
 
 
@@ -55,6 +57,25 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(server.requests[0].body["temperature"], 0.25)
             self.assertEqual(len(server.requests), 1)
 
+    def test_provider_finish_reason_is_distinct_from_execution_status(self):
+        payload = completion({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        payload["choices"][0]["finish_reason"] = "length"
+        with ProtocolDouble([Response(200, payload)]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.finish_reason, "length")
+            self.assertEqual(result.attempts[0].finish_reason, "length")
+
+    def test_missing_provider_finish_reason_is_not_synthesized(self):
+        payload = completion()
+        payload["choices"][0]["finish_reason"] = None
+        with ProtocolDouble([Response(200, payload)]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertIsNone(result.finish_reason)
+            self.assertIsNone(result.attempts[0].finish_reason)
+            self.assertEqual(result.attempts[0].finish_reason_observations, ())
+
     def test_provider_failure_is_sanitized_and_not_replayed(self):
         with ProtocolDouble([Response(500, {"error": {"message": "synthetic-key"}}),
                              Response(200, completion())]) as server:
@@ -64,6 +85,98 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(len(result.attempts), 1)
             self.assertEqual(len(server.requests), 1)
             self.assertNotIn("synthetic-key", repr(result))
+
+    def test_unsupported_nonstream_response_retains_reported_evidence(self):
+        payload = completion({"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6})
+        payload["choices"][0]["message"] = {
+            "role": "assistant", "content": None,
+            "tool_calls": [{"id": "call-1", "type": "function",
+                            "function": {"name": "tool", "arguments": "{}"}}],
+        }
+        payload["choices"][0]["finish_reason"] = "tool_calls"
+        with ProtocolDouble([Response(200, payload)]) as server:
+            result = self.execute(server)
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.failure.category, "unsupported")
+            self.assertEqual(result.attempts[0].input_tokens, 4)
+            self.assertEqual(result.attempts[0].output_tokens, 2)
+            self.assertEqual(result.reported_model, "reported-model")
+            self.assertEqual(result.response_id, "response-1")
+            self.assertEqual(result.finish_reason, "tool_calls")
+
+    def test_clean_eof_without_finish_reason_is_an_interrupted_stream(self):
+        frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                 "model": "reported-model", "choices": [{"index": 0,
+                 "delta": {"role": "assistant", "content": "partial"}, "finish_reason": None}]}
+        wire = ("data: " + json.dumps(frame) + "\n\n").encode()
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.content, "partial")
+            self.assertEqual(result.attempts[0].stream_state, "interrupted")
+            self.assertEqual(len(result.attempts), 1)
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_sse_completion_marker_must_be_a_complete_standalone_event(self):
+        from execit._openai import _SSECompletionTracker
+        tracker = _SSECompletionTracker()
+        for chunk in (b"data: [DO", b"NE]\r\n", b"\r\n"):
+            tracker.feed(chunk)
+        self.assertTrue(tracker.done)
+        tracker = _SSECompletionTracker()
+        for chunk in (b"data: [DONE]\r", b"\r"):
+            tracker.feed(chunk)
+        self.assertTrue(tracker.done)
+        for payload in (b"data: [DONE]\n", b"data:\ndata: [DONE]\n\n",
+                        b"data: [DONE]\ndata: more\n\n"):
+            with self.subTest(payload=payload):
+                tracker = _SSECompletionTracker()
+                tracker.feed(payload)
+                self.assertFalse(tracker.done)
+
+    def test_finish_reason_is_sufficient_when_stream_ends_cleanly(self):
+        frames = [
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0,
+             "delta": {"role": "assistant", "content": "complete"}, "finish_reason": None}]},
+            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+             "model": "reported-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        wire = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.content, "complete")
+            self.assertEqual(result.finish_reason, "stop")
+            self.assertEqual(result.attempts[0].finish_reason, "stop")
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
+
+    def test_conflicting_stream_finish_reasons_are_not_silently_selected(self):
+        def frame(reason, content):
+            return {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
+                    "model": "reported-model", "choices": [{"index": 0,
+                    "delta": {"content": content} if content else {}, "finish_reason": reason}]}
+        wire = b"".join(("data: " + json.dumps(item) + "\n\n").encode()
+                        for item in (frame(None, "hello"), frame("stop", ""), frame("length", ""))) + b"data: [DONE]\n\n"
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", "hello double"),), "key-ref", ())
+            result = await Execution(request, credential_resolver=lambda ref: "synthetic-key", stream=True,
+                                     _transport=LoopbackTransport(server.url + "/v1")).run()
+            self.assertEqual(result.status, "completed")
+            self.assertIsNone(result.finish_reason)
+            self.assertIsNone(result.attempts[0].finish_reason)
+            self.assertEqual(result.attempts[0].finish_reason_observations, ("stop", "length"))
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
+            asyncio.run(run(server))
 
     def test_absent_usage_remains_unknown(self):
         with ProtocolDouble([Response(200, completion())]) as server:
@@ -91,6 +204,52 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(len(server.requests), 1)
             self.assertNotIn("synthetic-key", repr(result))
 
+    def test_debug_logs_do_not_disclose_credentials_from_provider_error(self):
+        secret = "synthetic-key"
+        capture = io.StringIO()
+        handler = logging.StreamHandler(capture)
+        root = logging.getLogger()
+        previous = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            with ProtocolDouble([Response(401, {"error": {"message": secret}})]) as server:
+                result = self.execute(server)
+            self.assertEqual(result.status, "failed")
+            self.assertNotIn(secret, capture.getvalue())
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(previous)
+            handler.close()
+
+    def test_debug_logs_do_not_disclose_prompt_or_resolved_credential(self):
+        prompt = "synthetic-prompt-do-not-log"
+        secret = "synthetic-credential-do-not-log"
+        capture = io.StringIO()
+        handler = logging.StreamHandler(capture)
+        root = logging.getLogger()
+        previous = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        async def run(server):
+            request = Request("request-1", Target("openai", "requested-model"),
+                              (Message("user", prompt),), "key-ref", ())
+            transport = LoopbackTransport(server.url + "/v1")
+            try:
+                result = await Execution(request, credential_resolver=lambda ref: secret, _transport=transport).run()
+                self.assertEqual(result.status, "completed")
+            finally:
+                await transport.aclose()
+        try:
+            with ProtocolDouble([Response(200, completion())]) as server:
+                asyncio.run(run(server))
+            self.assertNotIn(prompt, capture.getvalue())
+            self.assertNotIn(secret, capture.getvalue())
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(previous)
+            handler.close()
+
     def test_provider_identity_echoing_credential_is_not_exposed(self):
         payload = completion()
         payload["id"] = "synthetic-key"
@@ -101,6 +260,15 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("synthetic-key", repr(result))
             self.assertIsNone(result.reported_model)
             self.assertIsNone(result.response_id)
+
+    def test_missing_backend_distribution_version_stays_unknown(self):
+        from importlib.metadata import PackageNotFoundError
+        with ProtocolDouble([Response(200, completion())]) as server:
+            with patch("execit._openai.version", side_effect=PackageNotFoundError):
+                result = self.execute(server)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.backend.package, "pydantic-ai-slim")
+            self.assertIsNone(result.backend.version)
 
     def test_conflicting_stream_identities_are_retained_without_selecting_one(self):
         frames = [
@@ -136,6 +304,8 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(result.attempts[0].input_tokens, 3)
             self.assertEqual(result.reported_model, "reported-model")
             self.assertIsNone(result.failure)
+            self.assertEqual(result.backend.package, "pydantic-ai-slim")
+            self.assertEqual(result.backend.version, "2.79.0")
         with ProtocolDouble([Response(200, completion({"prompt_tokens": 3}))]) as server:
             asyncio.run(run(server))
             self.assertEqual(len(server.requests), 1)
@@ -174,9 +344,11 @@ class AdapterTests(unittest.TestCase):
             result = await handle.run()
             self.assertEqual(result.status, "completed")
             self.assertEqual([(e.kind, e.text) for e in events], [("reasoning", "think"), ("content", "hello")])
+            self.assertTrue(all(isinstance(event, StreamEvent) for event in events))
             self.assertEqual(result.content, "hello")
             self.assertEqual(result.attempts[0].input_tokens, 3)
             self.assertEqual(result.attempts[0].stream_state, "completed")
+            self.assertIsNone(result.finish_reason)
         with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"})]) as server:
             asyncio.run(run(server))
 
@@ -361,6 +533,7 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(handle.report.failure.category, "cancelled")
             self.assertEqual(len(handle.report.attempts), 1)
             self.assertEqual(handle.report.attempts[0].outcome, "cancelled")
+            self.assertEqual(handle.report.backend.package, "pydantic-ai-slim")
             self.assertEqual(handle.sink_state, "failed")
             self.assertNotIn("sink secret", repr(handle.report))
         with ProtocolDouble([Response(200, completion(), hold=True)]) as server:

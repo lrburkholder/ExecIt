@@ -1,9 +1,10 @@
 import asyncio
 import unittest
+from threading import Event
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
-from execit import Execution, Message, Request, Target
+from execit import Attempt, Execution, Message, Request, StreamEvent, Target
 
 
 def make_request(**changes):
@@ -14,6 +15,10 @@ def make_request(**changes):
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_public_evidence_and_event_types_do_not_require_backend_import(self):
+        self.assertEqual(StreamEvent("content", "hello").text, "hello")
+        self.assertEqual(Attempt.__module__, "execit.evidence")
+
     def test_preflight_failure_is_retained_before_sink_and_no_credentials_resolved(self):
         resolved, delivered = [], []
         async def run():
@@ -26,6 +31,7 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(result.status, "failed")
             self.assertEqual(result.failure.category, "constraint")
             self.assertEqual(result.attempts, ())
+            self.assertIsNone(result.backend)
             self.assertEqual(result.request_id, "request-1")
             self.assertNotEqual(result.report_id, result.request_id)
             self.assertEqual(delivered, [(result, result)])
@@ -98,6 +104,42 @@ class ExecutionTests(unittest.TestCase):
                 await asyncio.sleep(0)
         asyncio.run(run())
 
+    def test_resolver_ignoring_cancellation_obeys_cleanup_budget(self):
+        async def run():
+            release = asyncio.Event()
+            async def resolver(reference):
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    return "secret"
+            handle = Execution(make_request(timeout=0.02, cleanup_timeout=0.02), credential_resolver=resolver)
+            try:
+                result = await asyncio.wait_for(handle.run(), timeout=0.5)
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(result.failure.message, "Execution timed out")
+                self.assertEqual(result.attempts, ())
+                self.assertTrue(handle.cleanup_incomplete)
+            finally:
+                release.set()
+                await asyncio.sleep(0)
+        asyncio.run(run())
+
+    def test_timed_out_sync_resolver_reports_incomplete_cleanup(self):
+        release = Event()
+        def resolver(reference):
+            release.wait(2)
+            return "secret"
+        async def run():
+            handle = Execution(make_request(timeout=0.05, cleanup_timeout=0.05), credential_resolver=resolver)
+            try:
+                result = await handle.run()
+                self.assertEqual(result.status, "failed")
+                self.assertTrue(handle.cleanup_incomplete)
+            finally:
+                release.set()
+        asyncio.run(run())
+
     def test_abandoned_adapter_cannot_deliver_events_after_timeout(self):
         async def run():
             release = asyncio.Event()
@@ -153,6 +195,36 @@ class ExecutionTests(unittest.TestCase):
             self.assertNotIn("resolver-secret", repr(result))
         asyncio.run(run_broken())
 
+    def test_unexpected_adapter_failure_preserves_initiated_attempt(self):
+        async def run():
+            from datetime import datetime, timezone
+            async def adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted):
+                on_attempt(datetime.now(timezone.utc))
+                raise RuntimeError("adapter secret")
+            handle = Execution(make_request(), credential_resolver=lambda ref: "secret")
+            with patch("execit.execution._run_adapter", new=adapter):
+                result = await handle.run()
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(result.failure.category, "provider")
+            self.assertEqual(result.failure.phase, "provider")
+            self.assertEqual(len(result.attempts), 1)
+            self.assertEqual(result.attempts[0].outcome, "failed")
+            self.assertNotIn("adapter secret", repr(result))
+        asyncio.run(run())
+
+    def test_backend_import_failure_is_not_a_credential_failure(self):
+        async def run():
+            async def adapter(*args):
+                raise ModuleNotFoundError("backend secret")
+            handle = Execution(make_request(), credential_resolver=lambda ref: "secret")
+            with patch("execit.execution._run_adapter", new=adapter):
+                result = await handle.run()
+            self.assertEqual(result.failure.category, "configuration")
+            self.assertEqual(result.failure.phase, "backend")
+            self.assertEqual(result.attempts, ())
+            self.assertNotIn("backend secret", repr(result))
+        asyncio.run(run())
+
     def test_credential_is_resolved_once_after_preflight(self):
         refs = []
         def resolve(ref):
@@ -167,6 +239,8 @@ class ExecutionTests(unittest.TestCase):
             reported_model: object = None
             response_id: object = None
             before_send: bool = False
+            backend: object = None
+            finish_reason: object = None
         async def run():
             fake = FakeResult()
             with patch("execit.execution._run_adapter", new=AsyncMock(return_value=fake)):

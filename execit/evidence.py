@@ -2,6 +2,13 @@
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from .request import Failure
+
+
+@dataclass(frozen=True)
+class BackendIdentity:
+    package: str
+    version: str | None
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,56 @@ class TokenEvidence:
     source: str | None
     completeness: str
     included_attempts: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    ordinal: int
+    started_at: datetime
+    ended_at: datetime
+    outcome: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    failure: Failure | None = None
+    stream_state: str = "not_streamed"
+    usage_observations: tuple[tuple[int | None, int | None, int | None], ...] = ()
+    reported_model: str | None = None
+    response_id: str | None = None
+    identity_observations: tuple[tuple[str | None, str | None], ...] = ()
+    finish_reason: str | None = None
+    finish_reason_observations: tuple[str, ...] = ()
+
+    @property
+    def input_token_source(self):
+        return "provider_reported" if self.input_tokens is not None else None
+
+    @property
+    def output_token_source(self):
+        return "provider_reported" if self.output_tokens is not None else None
+
+    @property
+    def token_observations(self):
+        if self.outcome != "completed" or self.stream_state == "interrupted":
+            completeness = "partial"
+        elif len(self.usage_observations) == 1:
+            completeness = "complete"
+        else:
+            completeness = "unknown"
+        names = ("input_tokens", "output_tokens", "total_tokens")
+        return tuple(TokenObservation(name, value, "tokens", "provider_reported", self.ordinal,
+                                      "attempt", completeness, index)
+                     for index, frame in enumerate(self.usage_observations, start=1)
+                     for name, value in zip(names, frame) if value is not None)
+
+    @property
+    def identity_claims(self):
+        return tuple(IdentityClaim(subject, value, "provider_reported", self.ordinal, "attempt", index)
+                     for index, frame in enumerate(self.identity_observations, start=1)
+                     for subject, value in zip(("model", "response_id"), frame) if value is not None)
+
+    @property
+    def cost_evidence(self):
+        return CostEvidence()
 
 
 def summarize_tokens(attempts, field):

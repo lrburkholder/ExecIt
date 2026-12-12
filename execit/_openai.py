@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import asyncio
 import re
+from importlib.metadata import PackageNotFoundError, version
 
 import httpx2
 from openai import AsyncOpenAI
@@ -20,55 +21,8 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from .request import Failure
 from ._retry import is_before_send
-from .evidence import CostEvidence, IdentityClaim, TokenObservation
-
-
-@dataclass(frozen=True)
-class Attempt:
-    ordinal: int
-    started_at: datetime
-    ended_at: datetime
-    outcome: str
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    failure: Failure | None = None
-    stream_state: str = "not_streamed"
-    usage_observations: tuple[tuple[int | None, int | None, int | None], ...] = ()
-    reported_model: str | None = None
-    response_id: str | None = None
-    identity_observations: tuple[tuple[str | None, str | None], ...] = ()
-
-    @property
-    def input_token_source(self):
-        return "provider_reported" if self.input_tokens is not None else None
-
-    @property
-    def output_token_source(self):
-        return "provider_reported" if self.output_tokens is not None else None
-
-    @property
-    def token_observations(self):
-        if self.outcome != "completed" or self.stream_state == "interrupted":
-            completeness = "partial"
-        elif len(self.usage_observations) == 1:
-            completeness = "complete"
-        else:
-            completeness = "unknown"
-        names = ("input_tokens", "output_tokens", "total_tokens")
-        return tuple(TokenObservation(name, value, "tokens", "provider_reported", self.ordinal,
-                                      "attempt", completeness, index)
-                     for index, frame in enumerate(self.usage_observations, start=1)
-                     for name, value in zip(names, frame) if value is not None)
-
-    @property
-    def identity_claims(self):
-        return tuple(IdentityClaim(subject, value, "provider_reported", self.ordinal, "attempt", index)
-                     for index, frame in enumerate(self.identity_observations, start=1)
-                     for subject, value in zip(("model", "response_id"), frame) if value is not None)
-
-    @property
-    def cost_evidence(self):
-        return CostEvidence()
+from .evidence import Attempt, BackendIdentity
+from .events import StreamEvent
 
 
 @dataclass(frozen=True)
@@ -80,24 +34,107 @@ class AttemptResult:
     reported_model: str | None = None
     response_id: str | None = None
     before_send: bool = False
+    backend: BackendIdentity | None = None
+    finish_reason: str | None = None
 
 
-class _BorrowedTransport(httpx2.AsyncBaseTransport):
-    """A client may close this wrapper without closing the owner's transport."""
-    def __init__(self, transport):
+class _SSECompletionTracker:
+    """Recognize a complete SSE [DONE] event without retaining response bodies."""
+    def __init__(self):
+        self.done = False
+        self._line = bytearray()
+        self._discard_line = False
+        self._data = bytearray()
+        self._has_data = False
+        self._invalid_event = False
+        self._after_cr = False
+
+    def feed(self, chunk):
+        offset = 0
+        while offset < len(chunk):
+            if self._after_cr:
+                self._after_cr = False
+                if chunk[offset] == 10:
+                    offset += 1
+                    if offset == len(chunk):
+                        break
+            cr = chunk.find(b"\r", offset)
+            lf = chunk.find(b"\n", offset)
+            endpoints = [position for position in (cr, lf) if position >= 0]
+            end = min(endpoints) if endpoints else len(chunk)
+            part = chunk[offset:end]
+            if not self._discard_line:
+                if len(self._line) + len(part) > 128:
+                    self._line.clear()
+                    self._discard_line = True
+                else:
+                    self._line.extend(part)
+            if end == len(chunk):
+                break
+            self._after_cr = chunk[end] == 13
+            offset = end + 1
+            if self._discard_line:
+                self._invalid_event = True
+            else:
+                line = bytes(self._line)
+                if not line:
+                    if not self._invalid_event and self._data == b"[DONE]":
+                        self.done = True
+                    self._data.clear()
+                    self._has_data = False
+                    self._invalid_event = False
+                elif line.startswith(b"data:"):
+                    value = line[5:]
+                    if value.startswith(b" "):
+                        value = value[1:]
+                    if self._has_data:
+                        self._data.extend(b"\n")
+                    self._data.extend(value)
+                    self._has_data = True
+                    if len(self._data) > 16:
+                        self._data.clear()
+                        self._invalid_event = True
+            self._line.clear()
+            self._discard_line = False
+
+
+class _TrackingStream(httpx2.AsyncByteStream):
+    def __init__(self, stream, tracker):
+        self._stream = stream
+        self._tracker = tracker
+
+    async def __aiter__(self):
+        async for chunk in self._stream:
+            self._tracker.feed(chunk)
+            yield chunk
+
+    async def aclose(self):
+        await self._stream.aclose()
+
+
+class _TrackingTransport(httpx2.AsyncBaseTransport):
+    """Observe completion while retaining the caller's transport ownership."""
+    def __init__(self, transport, *, owned, tracker):
         self.transport = transport
+        self.owned = owned
+        self.tracker = tracker
 
     async def handle_async_request(self, request):
-        return await self.transport.handle_async_request(request)
+        response = await self.transport.handle_async_request(request)
+        if self.tracker is not None:
+            response.stream = _TrackingStream(response.stream, self.tracker)
+        return response
 
-
-@dataclass(frozen=True)
-class StreamEvent:
-    kind: str
-    text: str
+    async def aclose(self):
+        if self.owned:
+            await self.transport.aclose()
 
 
 class _UnsupportedResponse(Exception):
+    pass
+
+
+class _IncompleteStream(Exception):
     pass
 
 
@@ -125,8 +162,14 @@ class _ObservedStream(OpenAIStreamedResponse):
     async def validate_chunks(self):
         self.observed_frames = []
         self.identity_frames = []
+        self.saw_finish_reason = False
+        self.finish_reasons = []
         async for chunk in super().validate_chunks():
             self.identity_frames.append((chunk.model, chunk.id))
+            if any(choice.index == 0 and choice.finish_reason is not None for choice in chunk.choices):
+                self.saw_finish_reason = True
+                self.finish_reasons.extend(choice.finish_reason for choice in chunk.choices
+                                           if choice.index == 0 and choice.finish_reason is not None)
             if chunk.usage is not None:
                 values = _counters(chunk.usage)
                 self.observed_frames.append(values)
@@ -150,6 +193,21 @@ def _stream_identity(streamed, credential):
         values = {frame[index] for frame in observations if frame[index] is not None}
         return next(iter(values)) if len(values) == 1 else None
     return agreed(0), agreed(1), observations
+
+
+def _observed_finish_reasons(response, streamed, credential):
+    if streamed is not None:
+        values = getattr(streamed, "finish_reasons", ())
+    elif response is not None:
+        values = ((response.provider_details or {}).get("finish_reason"),)
+    else:
+        values = ()
+    return tuple(safe for value in values if (safe := _safe_identity(value, credential)) is not None)
+
+
+def _agreed_finish_reason(observations):
+    values = set(observations)
+    return next(iter(values)) if len(values) == 1 else None
 
 
 class _ObservedModel(OpenAIChatModel):
@@ -181,6 +239,12 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
     content_parts = []
     callback_failed = False
     before_send = False
+    tracker = _SSECompletionTracker() if stream else None
+    try:
+        backend_version = version("pydantic-ai-slim")
+    except PackageNotFoundError:
+        backend_version = None
+    backend = BackendIdentity("pydantic-ai-slim", backend_version)
     try:
         messages = []
         for message in request.messages:
@@ -195,7 +259,10 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                             ("top_p", request.generation.top_p)):
             if value is not None:
                 settings[name] = value
-        client_transport = _BorrowedTransport(transport) if transport is not None else None
+        owned_transport = transport is None
+        client_transport = _TrackingTransport(
+            transport if transport is not None else httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
+            owned=owned_transport, tracker=tracker)
         async with httpx2.AsyncClient(transport=client_transport, trust_env=False, follow_redirects=False) as http:
             async with AsyncOpenAI(base_url="https://api.openai.com/v1", api_key=credential,
                                    max_retries=0, http_client=http) as client:
@@ -227,6 +294,8 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                                     except Exception:
                                         callback_failed = True
                                         break
+                        if not callback_failed and not (tracker.done or getattr(streamed, "saw_finish_reason", False)):
+                            raise _IncompleteStream
                         response = streamed.get()
                         frames = getattr(streamed, "observed_frames", ())
                         observed = _latest_counters(frames)
@@ -240,19 +309,24 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
             frames = getattr(streamed, "observed_frames", ()) if streamed is not None else ()
             partial = _latest_counters(frames)
             reported_model, response_id, identities = _stream_identity(streamed, credential)
+            finish_observations = _observed_finish_reasons(None, streamed, credential)
+            finish_reason = _agreed_finish_reason(finish_observations)
             failure = Failure("cancelled", "Execution cancelled", phase="provider")
             attempt = Attempt(1, started, datetime.now(timezone.utc), "cancelled", partial[0], partial[1],
                               failure, "interrupted" if stream else "not_streamed", tuple(frames),
-                              reported_model, response_id, identities)
+                              reported_model, response_id, identities, finish_reason, finish_observations)
             on_interrupted(AttemptResult("cancelled", (attempt,), failure,
                                          content="".join(content_parts) if content_parts else None,
-                                         reported_model=reported_model, response_id=response_id))
+                                         reported_model=reported_model, response_id=response_id, backend=backend,
+                                         finish_reason=finish_reason))
         raise
     except ModelHTTPError as exc:
         category = "authentication" if exc.status_code in (401, 403) else "provider"
         failure = Failure(category, "Provider request failed", phase="provider")
     except _UnsupportedResponse:
         failure = Failure("unsupported", "Unsupported response", phase="provider")
+    except _IncompleteStream:
+        failure = Failure("provider", "Stream ended before completion", phase="provider")
     except Exception as exc:
         before_send = initiated and is_before_send(exc)
         failure = Failure("provider", "Provider request failed", phase="provider",
@@ -261,14 +335,23 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
         failure = Failure("callback", "Stream callback failed", phase="callback")
     ended = datetime.now(timezone.utc)
     if failure is not None:
-        frames = getattr(streamed, "observed_frames", ()) if streamed is not None else ()
+        frames = (getattr(streamed, "observed_frames", ()) if stream else
+                  ((observed,) if observed is not None and any(value is not None for value in observed) else ()))
         partial = _latest_counters(frames)
-        reported_model, response_id, identities = _stream_identity(streamed, credential)
+        if not stream and response is not None:
+            reported_model = _safe_identity(response.model_name, credential)
+            response_id = _safe_identity(response.provider_response_id, credential)
+            identities = ((reported_model, response_id),)
+        else:
+            reported_model, response_id, identities = _stream_identity(streamed, credential)
+        finish_observations = _observed_finish_reasons(response, streamed, credential)
+        finish_reason = _agreed_finish_reason(finish_observations)
         attempts = (Attempt(1, started, ended, "failed", partial[0], partial[1], failure,
                             "interrupted" if stream else "not_streamed", tuple(frames),
-                            reported_model, response_id, identities),) if initiated else ()
+                            reported_model, response_id, identities, finish_reason, finish_observations),) if initiated else ()
         return AttemptResult("failed", attempts, failure, content="".join(content_parts) if content_parts else None,
-                             reported_model=reported_model, response_id=response_id, before_send=before_send)
+                             reported_model=reported_model, response_id=response_id, before_send=before_send,
+                             backend=backend, finish_reason=finish_reason)
     input_tokens, output_tokens, _ = observed
     frames = tuple(getattr(streamed, "observed_frames", ())) if stream else ((observed,) if any(v is not None for v in observed) else ())
     if stream:
@@ -277,10 +360,14 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
         model_id = _safe_identity(response.model_name, credential)
         response_id = _safe_identity(response.provider_response_id, credential)
         identities = ((model_id, response_id),)
+    finish_observations = _observed_finish_reasons(response, streamed, credential)
+    finish_reason = _agreed_finish_reason(finish_observations)
     return AttemptResult("completed", (Attempt(1, started, ended, "completed", input_tokens, output_tokens,
                                                 stream_state="completed" if stream else "not_streamed",
                                                 usage_observations=frames,
                                                 reported_model=model_id, response_id=response_id,
-                                                identity_observations=identities),),
+                                                identity_observations=identities, finish_reason=finish_reason,
+                                                finish_reason_observations=finish_observations),),
                          content="".join(content_parts) if stream else "".join(part.content for part in response.parts),
-                         reported_model=model_id, response_id=response_id)
+                         reported_model=model_id, response_id=response_id, backend=backend,
+                         finish_reason=finish_reason)

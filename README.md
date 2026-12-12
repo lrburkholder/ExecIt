@@ -1,23 +1,101 @@
 # ExecIt
 
-ExecIt is a lightweight Python library for governed AI model and agent execution. Its mission is to provide reliable, observable and constrained execution through existing open standards, with minimal application coupling.
+ExecIt is an experimental Python library for governed AI model and agent
+execution. It provides application-independent execution mechanics and evidence;
+consumers retain policy, orchestration, roles and durable state. Battalion is an
+initial consumer, not an architectural dependency. ExecIt is not a workflow
+engine or agent orchestration framework.
 
-## Project identity
+The current implementation supports direct OpenAI Chat Completions requests
+with an explicit model and API credential reference. It can stream text and
+reasoning events, retain attempt and usage evidence, enforce an execution
+deadline, and report failures and cancellation. It rejects custom endpoints and
+nonempty mandatory constraints before dispatch. Local and hosted free-model
+support is tracked separately in [EXE-024](https://github.com/lrburkholder/ExecIt/issues/24).
 
-- Repository: [lrburkholder/ExecIt](https://github.com/lrburkholder/ExecIt)
-- Planned Python distribution and import name: `execit`
-- License: [MIT](LICENSE), copyright 2026 Luke Burkholder
+## Status and installation
 
-The distribution and import names are provisional until the first release is accepted by PyPI. There is no published package or supported installation yet. Version, Python compatibility, dependencies and build metadata will be established for the first useful release.
+This is a pre-release implementation, not a published or qualified release.
+The development metadata currently targets Python 3.14 and pins Pydantic AI
+Slim 2.79.0, OpenAI 3.65.0 and HTTPX2 2.18.0. Synthetic tests have run on
+Windows with Python 3.14.6; authenticated provider behavior and other platforms
+remain unverified. The distribution name is provisional until PyPI accepts it.
 
-## Scope
+To install the development checkout into a Python 3.14 virtual environment:
 
-ExecIt is intended to provide application-independent execution mechanisms for explicitly selected model and agent targets, including constraints and execution evidence. Consumers retain decisions about policy, orchestration, roles and durable application state. Battalion is an initial consumer, not an architectural dependency or owner; ExecIt is not a workflow engine or agent orchestration framework.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+```
 
-The initial direct inference backend is selected in [ADR 0001](docs/adr/0001-direct-inference-backend.md).
-The proposed request, result and streaming boundary is specified in the [direct inference contract](docs/exe-009-direct-inference-contract.md).
-The proposed usage, attempt and qualification evidence is specified in the [execution evidence contract](docs/exe-011-execution-evidence-contract.md).
+Installation resolves the pinned dependencies. The first release and final
+packaging are tracked in [EXE-018](https://github.com/lrburkholder/ExecIt/issues/18).
 
-## Release status
+## Direct inference
 
-This repository is at the planning stage; no implementation is available yet. The first release is tracked in [issue #18](https://github.com/lrburkholder/ExecIt/issues/18) and is gated on a useful implementation and its qualification. At release time, confirm that PyPI accepts `execit`; an absent project page does not establish registration eligibility or reserve the name. PyPI may reject a name for other reasons, including similarity or a prohibited name; see [PyPI's naming guidance](https://docs.pypi.org/project-management/choosing-a-name/). Do not publish an empty package to reserve the name.
+The following example uses `OPENAI_MODEL` for an explicitly selected Chat
+Completions model and resolves `OPENAI_API_KEY` only when execution begins.
+It calls the OpenAI API and may incur charges.
+
+```python
+import asyncio
+import os
+
+from execit import Execution, Message, Request, Target
+
+
+async def main():
+    request = Request(
+        request_id="example-request",
+        target=Target(provider="openai", model=os.environ["OPENAI_MODEL"]),
+        messages=(Message(role="user", content="Explain the water cycle briefly."),),
+        credential="OPENAI_API_KEY",
+        constraints=(),
+    )
+    handle = Execution(request, credential_resolver=os.environ.get)
+    result = await handle.run()
+
+    if result.failure is not None:
+        print("Execution failed:", result.failure.category)
+        return
+    print(result.content)
+    print("Provider finish reason:", result.finish_reason)
+    print("Input token evidence:", result.input_usage)
+    print("Cost evidence:", result.cost_evidence)
+
+
+asyncio.run(main())
+```
+
+For streaming, pass `stream=True` and an `on_event` callback to `Execution`;
+events carry `kind` (`content` or `reasoning`) and `text`. The final result is
+returned by `run()` and retained on the handle. Callback failures raise
+`CallbackError`; cancellation propagates after local cleanup. The retained
+report remains available on the handle. A sink may receive evidence without
+generated content.
+
+The provider's finish reason is separate from execution status and may be
+unknown. Unknown usage or cost stays unknown, rather than becoming zero. The current
+adapter does not calculate cost or qualify production failures for automatic
+retry. Local cancellation does not prove remote work or billing stopped. See
+the [implementation status](docs/exe-014-implementation-status.md) for the
+supported subset, cleanup behavior and remaining qualification gaps.
+
+## Tests and design
+
+The default tests use a loopback protocol double and synthetic credentials;
+they do not call a paid provider. With the development dependencies installed:
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+```
+
+Direct-contract cases require the bridge; without it they are skipped, not
+counted as implementation evidence. See [tests/README.md](tests/README.md) for
+the bridge and gate. The [backend ADR](docs/adr/0001-direct-inference-backend.md),
+[direct inference contract](docs/exe-009-direct-inference-contract.md) and
+[execution evidence contract](docs/exe-011-execution-evidence-contract.md)
+describe the design and its boundaries.
+
+ExecIt is licensed under the [MIT License](LICENSE), copyright 2026 Luke
+Burkholder. The repository is [lrburkholder/ExecIt](https://github.com/lrburkholder/ExecIt).

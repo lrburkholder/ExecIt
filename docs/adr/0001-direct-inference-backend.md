@@ -19,7 +19,7 @@ Select **Pydantic AI Slim** as ExecIt's direct inference backend for the initial
 
 The qualification pins are evidence of what was tested, not an automatically chosen production dependency range. [EXE-014](https://github.com/lrburkholder/ExecIt/issues/14) must establish supported versions and test the actual implementation. OpenAI model availability and authenticated behavior remain unverified until separately tested.
 
-Free local and hosted models are deferred to [EXE-016](https://github.com/lrburkholder/ExecIt/issues/16). ChatGPT subscription sign-in, Codex, Claude Code and other coding-agent or subscription integrations are outside this initial direct-inference decision. A local protocol double is part of testing, not a claim of local-model support. Agent execution remains a separate concern.
+Free local and hosted model qualification is tracked in [EXE-024](https://github.com/lrburkholder/ExecIt/issues/24); [EXE-016](https://github.com/lrburkholder/ExecIt/issues/16) retains Battalion migration and parity verification. ChatGPT subscription sign-in, Codex, Claude Code and other coding-agent or subscription integrations are outside this initial direct-inference decision. A local protocol double is part of testing, not a claim of local-model support. Agent execution remains a separate concern.
 
 ## Implementation consequences
 
