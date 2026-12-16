@@ -11,8 +11,9 @@ and two experimental [Ollama and Groq routes](docs/exe-024-free-model-qualificat
 It can stream text and reasoning events, retain attempt and usage evidence,
 enforce an execution
 deadline, and report failures and cancellation. It checks the selected route
-and mandatory constraints before credential resolution. Only synthetic
-requests have been tested on the two new routes.
+and mandatory constraints before credential resolution. See the
+[live checks](docs/exe-024-free-model-qualification.md#live-ollama-checks)
+for the models tested locally. Groq has only been tested synthetically.
 
 ## Status and installation
 
@@ -97,6 +98,10 @@ as `Execution(hosted, credential_resolver=os.environ.get)`. Running it sends
 messages to Groq and may incur charges depending on the account. Check the
 [setup, quota and verification limits](docs/exe-024-free-model-qualification.md)
 before running either request. OpenAI still rejects all endpoint overrides.
+
+The same local endpoint also accepts `qwen3.5:4b` and `qwen3.5:9b`.
+The [Ollama probe](docs/exe-024-free-model-qualification.md#live-ollama-checks)
+prints the response and saves each result for remote review.
 
 ### Mandatory constraints
 

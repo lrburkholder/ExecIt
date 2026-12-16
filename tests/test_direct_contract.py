@@ -388,7 +388,7 @@ class FreeModelContractTests(unittest.TestCase):
                  custom_endpoint="http://127.0.0.1:11434/v1", credential=None)
     hosted = dict(provider="groq", model="openai/gpt-oss-20b",
                   custom_endpoint="https://api.groq.com/openai/v1", credential="synthetic-groq-key")
-    routes = (local, hosted)
+    routes = (local, dict(local, model="qwen3.5:4b"), dict(local, model="qwen3.5:9b"), hosted)
 
     @classmethod
     def setUpClass(cls):
@@ -399,17 +399,19 @@ class FreeModelContractTests(unittest.TestCase):
 
     def test_route_mismatch_and_unverified_guarantees_precede_resolution(self):
         with ProtocolDouble([]) as server:
-            for route, other in (self.routes, self.routes[::-1]):
+            for route in self.routes:
+                other = self.local if route is self.hosted else self.hosted
                 cases = [
                     (dict(custom_endpoint=None), "unsupported_target"),
                     (dict(custom_endpoint=other["custom_endpoint"]), "unsupported_target"),
                     (dict(custom_endpoint=route["custom_endpoint"] + "?key=secret"), "unsupported_target"),
                     (dict(custom_endpoint=server.url + "/v1"), "unsupported_target"),
                     (dict(model=other["model"]), "unsupported_target"),
+                    (dict(model="qwen3.5:latest"), "unsupported_target"),
                     (dict(constraints=("local_only",)), "locality_unverified"),
                     (dict(constraints=("zero_cost",)), "zero_cost_unverified"),
-                    (dict(credential=other["credential"]), "credential_not_allowed" if route is self.local
-                     else "credential_reference_required"),
+                    (dict(credential=other["credential"]), "credential_reference_required" if route is self.hosted
+                     else "credential_not_allowed"),
                 ]
                 for changes, detail in cases:
                     with self.subTest(provider=route["provider"], changes=changes):
@@ -523,10 +525,14 @@ class FreeModelContractTests(unittest.TestCase):
         self.assertEqual(wire.body["temperature"], 0.25)
         self.assertEqual(wire.body["max_completion_tokens"], 128)
         self.assertNotIn("ambient", repr(wire.headers))
-        if route is self.local:
+        if route["provider"] == "ollama":
             self.assertFalse(resolved)
             self.assertNotIn("authorization", wire.headers)
             self.assertNotIn("include_reasoning", wire.body)
+            if route["model"].startswith("qwen3.5:"):
+                self.assertEqual(wire.body["reasoning_effort"], "none")
+            else:
+                self.assertNotIn("reasoning_effort", wire.body)
         else:
             self.assertTrue(resolved)
             self.assertEqual(wire.headers["authorization"], "Bearer synthetic-groq-key")

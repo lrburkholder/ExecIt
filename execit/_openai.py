@@ -22,7 +22,7 @@ from pydantic_ai.messages import (ModelRequest, ModelResponse, SystemPromptPart,
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIStreamedResponse
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from .request import Failure, _GROQ, _OLLAMA
+from .request import Failure, _GROQ, _OLLAMA_ENDPOINT, _OLLAMA_TARGETS, _QWEN35_TARGETS
 from ._retry import is_before_send
 from .evidence import Attempt, BackendIdentity
 from .events import OutputPart, StreamEvent
@@ -129,9 +129,9 @@ def _chat_client(target, credential, http):
     if target.provider == "openai":
         return AsyncOpenAI(base_url="https://api.openai.com/v1", api_key=credential,
                            max_retries=0, http_client=http)
-    if target == _OLLAMA:
+    if target in _OLLAMA_TARGETS:
         # The SDK requires a value. The transport strips it before dispatch.
-        return _CompatibleClient(base_url=_OLLAMA.endpoint, api_key="keyless", max_retries=0, http_client=http)
+        return _CompatibleClient(base_url=_OLLAMA_ENDPOINT, api_key="keyless", max_retries=0, http_client=http)
     if target == _GROQ:
         return _CompatibleClient(base_url=_GROQ.endpoint, api_key=credential, max_retries=0, http_client=http)
     raise ValueError("Unsupported target")
@@ -303,9 +303,12 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                 settings[name] = value
         if request.target == _GROQ:
             settings["extra_body"] = {"include_reasoning": False}
+        elif request.target in _QWEN35_TARGETS:
+            # Keep Qwen3.5 in text mode for both streaming and non-streaming calls.
+            settings["extra_body"] = {"reasoning_effort": "none"}
         client_transport = _TrackingTransport(
             transport if transport is not None else httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
-            owned=owned_transport, tracker=tracker, keyless=request.target == _OLLAMA)
+            owned=owned_transport, tracker=tracker, keyless=request.target in _OLLAMA_TARGETS)
         async with httpx2.AsyncClient(transport=client_transport, trust_env=False, follow_redirects=False) as http:
             async with _chat_client(request.target, credential, http) as client:
                 model = _ObservedModel(request.target.model, provider=OpenAIProvider(openai_client=client))

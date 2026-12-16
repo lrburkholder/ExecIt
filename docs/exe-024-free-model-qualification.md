@@ -1,8 +1,8 @@
 # EXE-024 · Local and hosted direct inference
 
-**Synthetic qualification only, 2026-12-16.** The two targets below passed
-through ExecIt's installed backend to a scripted HTTP peer. No Ollama server,
-model weights, Groq account or live inference service was exercised.
+**2026-12-16.** The synthetic checks use a scripted HTTP peer. The live
+checks below use a local Ollama installation. Groq remains unverified
+against a live account.
 
 ## Target selection
 
@@ -13,6 +13,7 @@ ExecIt appends `/chat/completions` to the selected base URL.
 | Provider | Model | Required base URL | Credential |
 | --- | --- | --- | --- |
 | `ollama` | `qwen2.5:0.5b` | `http://127.0.0.1:11434/v1` | Explicit `None`. No resolver call or Authorization header. |
+| `ollama` | `qwen3.5:4b`, `qwen3.5:9b` | `http://127.0.0.1:11434/v1` | Same keyless mode. Each tag must be selected explicitly. |
 | `groq` | `openai/gpt-oss-20b` | `https://api.groq.com/openai/v1` | Opaque reference to a Groq key, resolved at execution. |
 
 Aliases, other tags, different ports, trailing slashes, query strings, hosted
@@ -24,13 +25,13 @@ uses only `https://api.openai.com/v1/chat/completions`.
 
 ### Ollama
 
-For a future local run, install [Ollama for Windows](https://docs.ollama.com/windows),
-start its local server and run `ollama pull qwen2.5:0.5b`. The
+Install [Ollama for Windows](https://docs.ollama.com/windows),
+start its local server and pull the selected tag. The
 [model catalog](https://ollama.com/library/qwen2.5:0.5b) lists a 398 MB
 Q4_K_M artifact. Record `ollama --version` and `ollama list` at test time
-because tags can change. No installation, version or digest was verified here.
-The lightweight model makes it practical to check the protocol on a laptop.
-Hardware fit, performance and answer quality remain unmeasured.
+because tags can change. On Qwen3.5, ExecIt sends
+[`reasoning_effort="none"`](https://docs.ollama.com/api/openai-compatibility)
+in both modes to request text without thinking output.
 
 The [local compatibility API](https://docs.ollama.com/api/openai-compatibility)
 ignores the SDK key. ExecIt supplies a placeholder to the SDK and removes the
@@ -57,6 +58,60 @@ No account quota, hosted server version, service tier or actual 429 payload
 was observed. A paid account can incur charges at this same URL. ExecIt has
 no way to infer the plan or the owner of a syntactically usable key.
 
+## Live Ollama checks
+
+Run from the checkout on the machine hosting Ollama. A remote shell can
+invoke the probe without exposing the Ollama port. Use the Python environment
+with ExecIt's dependencies installed. The probe never downloads or deletes
+models. It appends a JSON line after each check, including a failed request,
+and returns a nonzero exit code if a check fails.
+
+```powershell
+$env:OLLAMA_HOST = '127.0.0.1:11434'
+$output = Join-Path $PWD 'ollama-results.jsonl'
+$model = 'qwen3.5:4b'
+ollama pull $model
+if ($LASTEXITCODE -ne 0) { throw 'Model download failed' }
+python -B -m qualification.exe024.ollama_probe $model --output $output
+Get-Content -LiteralPath $output | ForEach-Object { $_ | ConvertFrom-Json } |
+    Format-Table model,mode,status,seconds,content -Wrap
+```
+
+After reviewing the output, use `ollama rm qwen3.5:4b` if the download was
+temporary. Repeat with `$model = 'qwen3.5:9b'` and the same output path.
+The file records timestamps, requested and reported models, output, token
+counts, timings and local cleanup. The normal and streamed requests use the
+same prompt, temperature zero, 48 output tokens, no retries and a 180-second
+deadline. The third check deliberately cancels on the first content fragment.
+Elapsed time includes setup and possible model loading. This checks transport
+and reporting, not model quality or sustained throughput.
+
+On Windows 11 with Ollama 0.40.22 and an RTX 4060 Laptop GPU, the first
+`qwen2.5:0.5b` request hit a 60-second deadline. A separate warm run with
+a 120-second deadline returned the numbers 1 through 10 in both modes
+(46 input and 30 output tokens), retained the first fragment on cancellation,
+and finished local cleanup. Ollama reported digest prefix `a8b0c5157701`
+and 100% GPU placement. Both mandatory locality and zero-cost checks failed
+before dispatch as expected.
+
+The [six Qwen3.5 checks](../qualification/exe024/ollama-2026-12-16.jsonl)
+ran on the same laptop, first 4B and then 9B. Ollama
+reported Q4_K_M, a 4,096-token context and 100% GPU placement for each.
+The prompt was “Count from one to ten in English, separated by commas.
+Only output the list.”
+
+| Tag and digest prefix | Normal | Stream | Input / output tokens per completed call | Retained on cancellation |
+| --- | --- | --- | --- | --- |
+| `qwen3.5:4b` · `d8b0f5e9760c` | 36.438 s | 0.322 s | 29 / 20 | `one` |
+| `qwen3.5:9b` · `56671c2ab938` | 8.300 s | 0.756 s | 29 / 30 | `1` |
+
+Normal and streamed output matched for each model. 4B returned
+`one, two, three, four, five, six, seven, eight, nine, ten` and 9B returned
+`1, 2, 3, 4, 5, 6, 7, 8, 9, 10`. Both reported `stop` on completed requests.
+Both cancellations left token counts unknown and local cleanup completed.
+The first call included loading and the next reused the model. These single
+observations cannot establish which model loads faster.
+
 ## Synthetic checks
 
 **Installed environment.** Windows 11 AMD64 build 26300, CPython 3.14.6,
@@ -66,7 +121,7 @@ these installed dependencies. Follow the [development install](../README.md#stat
 and activate that environment first.
 
 **Results.** All 32 contract tests passed, including six route tests with
-multiple cases. All 127 tests in the full suite passed, including those 32.
+multiple cases. All 129 tests in the full suite passed, including those 32.
 Both runs had zero skips.
 
 Run from the repository root in PowerShell. No keys or servers are needed.
@@ -116,7 +171,7 @@ deferral for free-model work. EXE-016 owns Battalion integration and parity.
 
 | Target | Verified here | Remaining work before adoption |
 | --- | --- | --- |
-| Ollama | Keyless fixed URL, both modes and shared controls above | Verify the actual server, digest, generation parameters, stream usage and cancellation. Map Battalion's LiteLLM `ollama_chat/` naming and native base address explicitly. Other local models need separate checks. |
+| Ollama | Keyless fixed URL, both modes and shared controls above. See the per-model live checks for observed behavior. | Map Battalion's LiteLLM `ollama_chat/` naming and native base address explicitly. Verify any additional model and its generation settings separately. |
 | Groq | Fixed hosted URL, resolved bearer header, text request, synthetic error and stream handling | Verify account eligibility, model availability, response format, reasoning suppression, usage frames and quota errors on a real free account. Check Battalion transcript and credential mapping. |
 
 For both, preserve unknown usage and cost in durable records. Reconcile

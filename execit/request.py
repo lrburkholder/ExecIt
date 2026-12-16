@@ -12,7 +12,9 @@ class Target:
     endpoint: str | None = None
 
 
-_OLLAMA = Target("ollama", "qwen2.5:0.5b", "http://127.0.0.1:11434/v1")
+_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/v1"
+_QWEN35_TARGETS = tuple(Target("ollama", name, _OLLAMA_ENDPOINT) for name in ("qwen3.5:4b", "qwen3.5:9b"))
+_OLLAMA_TARGETS = (Target("ollama", "qwen2.5:0.5b", _OLLAMA_ENDPOINT), *_QWEN35_TARGETS)
 _GROQ = Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1")
 
 
@@ -109,11 +111,11 @@ def preflight(request: Request, *, stream: bool = False) -> Failure | None:
     if target.provider == "openai":
         if target.endpoint is not None:
             return fail("unsupported", "custom_endpoint_unsupported")
-    elif type(target.endpoint) is not str or target not in (_OLLAMA, _GROQ):
+    elif type(target.endpoint) is not str or target not in (*_OLLAMA_TARGETS, _GROQ):
         return fail("unsupported", "unsupported_target")
     if not isinstance(request.request_id, str) or not request.request_id:
         return fail("configuration")
-    if target == _OLLAMA:
+    if target in _OLLAMA_TARGETS:
         if request.credential is not None:
             return fail("configuration", "credential_not_allowed")
     elif not isinstance(request.credential, str) or not request.credential.strip():
