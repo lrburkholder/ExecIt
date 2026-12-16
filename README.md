@@ -10,7 +10,7 @@ The current implementation supports direct OpenAI Chat Completions requests
 with an explicit model and API credential reference. It can stream text and
 reasoning events, retain attempt and usage evidence, enforce an execution
 deadline, and report failures and cancellation. It rejects custom endpoints and
-nonempty mandatory constraints before dispatch. Local and hosted free-model
+checks mandatory constraints before credential resolution. Local and hosted free-model
 support is tracked separately in [EXE-024](https://github.com/lrburkholder/ExecIt/issues/24).
 
 ## Status and installation
@@ -41,7 +41,7 @@ It calls the OpenAI API and may incur charges.
 import asyncio
 import os
 
-from execit import Execution, Message, Request, Target
+from execit import Constraint, Execution, Message, Request, Target
 
 
 async def main():
@@ -50,7 +50,8 @@ async def main():
         target=Target(provider="openai", model=os.environ["OPENAI_MODEL"]),
         messages=(Message(role="user", content="Explain the water cycle briefly."),),
         credential="OPENAI_API_KEY",
-        constraints=(),
+        retry_allowance=0,
+        constraints=(Constraint.NO_RETRIES,),
     )
     handle = Execution(request, credential_resolver=os.environ.get)
     result = await handle.run()
@@ -66,6 +67,24 @@ async def main():
 
 asyncio.run(main())
 ```
+
+### Mandatory constraints
+
+Use `constraints=()` for the standard admission checks alone. Each additional
+`Constraint` must hold for the whole execution. `STREAMING` requires `stream=True`,
+`NON_STREAMING` requires `stream=False` (the default), and `NO_RETRIES` requires
+`retry_allowance=0` (the default allowance is one). Set the options explicitly.
+ExecIt rejects conflicts without changing the options or choosing another target.
+For an offline check, call `preflight(request, stream=True)` with the same mode
+you plan to use. It returns a `Failure` or `None`. Execution repeats the check.
+
+The current adapter rejects `TOOL_CALLS`, `LOCAL_ONLY`, `ZERO_COST` and
+`REMOTE_TERMINATION`. Inspect `failure.detail` for the reason. A local-looking
+address, missing key or reported zero charge cannot verify locality or prevent
+spending. ACP provides no filesystem or process isolation here. See the
+[constraint checks and evidence](docs/exe-012-constraint-qualification.md).
+
+### Streaming and cancellation
 
 For streaming, pass `stream=True` and an `on_event` callback to `Execution`.
 Content and reasoning `StreamEvent` values carry `kind` and `text`; a final

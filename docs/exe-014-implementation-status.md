@@ -26,9 +26,10 @@ authenticated provider behavior or support on other platforms.
 `Result`, `Failure`, `CallbackError`, `StreamEvent`, `TerminalEvent`, `Attempt`, and the evidence types. Construct an
 `Execution` with a request and credential resolver, then await its single-use
 `run()` method. The resolver receives the request's opaque credential reference.
-The selected target is the standard OpenAI Chat Completions endpoint; custom
-endpoints and nonempty mandatory constraints fail preflight. The supported
-message subset is ordered text messages with system, user and assistant roles.
+The selected target is the standard OpenAI Chat Completions endpoint. Custom
+endpoints fail preflight. [EXE-012](exe-012-constraint-qualification.md) added
+typed `Constraint` checks for streaming mode and retry allowance after this baseline.
+The supported message subset is ordered text messages with system, user and assistant roles.
 Output-token limits map to `max_completion_tokens`; temperature and top-p are
 omitted when unspecified. Unsupported message and response shapes fail rather
 than being silently discarded.

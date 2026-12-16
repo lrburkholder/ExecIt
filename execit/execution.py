@@ -117,6 +117,8 @@ class Execution:
         if self._started:
             raise RuntimeError("Execution handle is single-use")
         self._started = True
+        # Keep every attempt and the report bound to the inputs checked before the first await.
+        request, stream = self.request, self.stream
         started = datetime.now(timezone.utc)
         monotonic_started = time.monotonic()
         attempt_result = None
@@ -132,7 +134,7 @@ class Execution:
         callback_finished.set()
         import_finished = Event()
         import_finished.set()
-        cleanup_budget = self.request.cleanup_timeout if _positive(self.request.cleanup_timeout) else 5
+        cleanup_budget = request.cleanup_timeout if _positive(request.cleanup_timeout) else 5
 
         def begin_cleanup():
             nonlocal cleanup_deadline
@@ -182,7 +184,7 @@ class Execution:
                     _consume_task_outcome(task)
                 raise
 
-        failure = preflight(self.request)
+        failure = preflight(request, stream=stream)
         if failure is None:
             try:
                 resolver_submitted = False
@@ -190,10 +192,10 @@ class Execution:
                 async def resolve():
                     nonlocal resolver_submitted
                     if inspect.iscoroutinefunction(self.credential_resolver):
-                        return await self.credential_resolver(self.request.credential)
+                        return await self.credential_resolver(request.credential)
                     def resolve_sync():
                         try:
-                            return self.credential_resolver(self.request.credential)
+                            return self.credential_resolver(request.credential)
                         finally:
                             resolver_finished.set()
                     resolver_submitted = True
@@ -201,7 +203,7 @@ class Execution:
                     return await value if inspect.isawaitable(value) else value
                 resolver_task = asyncio.create_task(resolve())
                 try:
-                    remaining = self.request.timeout - (time.monotonic() - monotonic_started)
+                    remaining = request.timeout - (time.monotonic() - monotonic_started)
                     done, _ = await asyncio.wait({resolver_task}, timeout=max(0, remaining))
                     if not done:
                         await stop_adapter(resolver_task)
@@ -218,25 +220,25 @@ class Execution:
                     failure = Failure("configuration", "Credential resolution failed", phase="credential")
                 else:
                     stage = "backend"
-                    remaining = self.request.timeout - (time.monotonic() - monotonic_started)
+                    remaining = request.timeout - (time.monotonic() - monotonic_started)
                     if remaining <= 0:
                         raise TimeoutError
                     async def run_attempts():
-                        for ordinal in range(1, self.request.retry_allowance + 2):
+                        for ordinal in range(1, request.retry_allowance + 2):
                             attempt_started.clear()
                             interrupted.clear()
-                            result = await _run_adapter(self.request, credential, self._transport,
-                                                        attempt_started.append, self.stream,
+                            result = await _run_adapter(request, credential, self._transport,
+                                                        attempt_started.append, stream,
                                                         dispatch_event if self.on_event is not None else None,
                                                         interrupted.append, import_finished)
                             if abandoned:
                                 return result
                             history.extend(replace(attempt, ordinal=ordinal) for attempt in result.attempts)
                             attempt_started.clear()
-                            if not result.before_send or ordinal > self.request.retry_allowance:
+                            if not result.before_send or ordinal > request.retry_allowance:
                                 return replace(result, attempts=tuple(history))
                             delay = random.uniform(0, min(0.25 * (2 ** min(ordinal - 1, 5)), 5.0))
-                            remaining_delay_budget = self.request.timeout - (time.monotonic() - monotonic_started)
+                            remaining_delay_budget = request.timeout - (time.monotonic() - monotonic_started)
                             if delay >= remaining_delay_budget:
                                 return replace(result, attempts=tuple(history))
                             self.backoff_delays.append(delay)
@@ -288,9 +290,9 @@ class Execution:
                     timed_out_attempts = tuple(history)
                 else:
                     failure = Failure("configuration", "Backend initialization failed", phase="backend")
-        target = self.request.target
+        target = request.target
         safe_target = Target(target.provider, target.model) if isinstance(target, Target) else None
-        self.report = Result(self.request.request_id, uuid4().hex,
+        self.report = Result(request.request_id, uuid4().hex,
                              attempt_result.status if attempt_result is not None else ("cancelled" if cancelled else "failed"), safe_target,
                              started, datetime.now(timezone.utc),
                              attempt_result.attempts if attempt_result is not None else timed_out_attempts, failure,
@@ -304,14 +306,15 @@ class Execution:
         # ordinary stream results have one final event before sink delivery.
         terminal_after_timeout = (abandoned and failure is not None and failure.detail == "timeout"
                                   and not self.cleanup_incomplete)
-        if self.stream and self.on_event is not None and not cancelled and (not abandoned or terminal_after_timeout) and (
+        if stream and self.on_event is not None and not cancelled and (not abandoned or terminal_after_timeout) and (
                 failure is None or failure.category != "callback"):
-            terminal_in_cleanup = terminal_after_timeout or not _positive(self.request.timeout)
+            # A rejected request never started a provider call. Preserve its preflight reason.
+            terminal_in_cleanup = terminal_after_timeout or (failure is not None and failure.phase == "preflight")
             if terminal_in_cleanup:
                 begin_cleanup()
                 remaining = max(0, cleanup_deadline - time.monotonic())
             else:
-                remaining = self.request.timeout - (time.monotonic() - monotonic_started)
+                remaining = request.timeout - (time.monotonic() - monotonic_started)
             if remaining <= 0:
                 if not terminal_in_cleanup:
                     failure = Failure("provider", "Execution timed out", phase="callback", detail="timeout")

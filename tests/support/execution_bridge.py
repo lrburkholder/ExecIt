@@ -7,22 +7,25 @@ import os
 import traceback
 from unittest.mock import patch
 
-from execit import CallbackError, Execution, Generation, Message, Request, Target, TerminalEvent
+from execit import CallbackError, Constraint, Execution, Generation, Message, Request, Target, TerminalEvent
 import execit._openai  # Load the installed backend before timing an execution.
 from support.bridge_transport import LoopbackTransport
 
 
 def execute(base_url, **options):
-    supported = {"credential", "unsupported_constraint", "custom_endpoint", "retry_allowance",
+    supported = {"credential", "constraints", "unsupported_constraint", "custom_endpoint", "retry_allowance",
                  "temperature", "max_output_tokens", "timeout", "ambient_endpoint",
                  "cancel_after_dispatch", "sink_error", "stream", "callback_error", "before_send_failures"}
     unsupported = set(options) - supported
     if unsupported:
         raise NotImplementedError("Bridge options not yet supported: " + ", ".join(sorted(unsupported)))
     secret = options.get("credential", "synthetic-key")
+    constraints = tuple(Constraint(name) for name in options.get("constraints", ()))
+    if options.get("unsupported_constraint"):
+        constraints += ("unsupported",)
     request = Request("contract-test", Target("openai", "requested-model", options.get("custom_endpoint")),
                       (Message("user", "hello double"),), "credential-ref" if secret is not None else None,
-                      ("unsupported",) if options.get("unsupported_constraint") else (),
+                      constraints,
                       generation=Generation(temperature=options.get("temperature"),
                                             max_output_tokens=options.get("max_output_tokens")),
                       retry_allowance=options.get("retry_allowance", 1), timeout=options.get("timeout", 30))
@@ -71,6 +74,7 @@ def execute(base_url, **options):
             return {
                 "status": report.status, "failure_category": report.failure.category if report.failure else None,
                 "failure_detail": report.failure.detail if report.failure else None,
+                "cleanup_incomplete": handle.cleanup_incomplete,
                 "requested_model": report.requested_target.model, "reported_model": report.reported_model,
                 "response_id": report.response_id, "content": report.content,
                 "attempt_count": len(attempts), "attempts": [

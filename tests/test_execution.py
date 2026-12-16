@@ -5,7 +5,7 @@ from threading import Event
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
-from execit import Attempt, Execution, Message, Request, StreamEvent, Target
+from execit import Attempt, Constraint, Execution, Message, Request, StreamEvent, Target
 
 
 def make_request(**changes):
@@ -38,6 +38,16 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(delivered, [(result, result)])
             self.assertEqual(resolved, [])
         asyncio.run(run())
+
+    def test_stream_deadline_does_not_mask_constraint_rejection(self):
+        events = []
+        handle = Execution(make_request(timeout=1e-12, constraints=(Constraint.ZERO_COST,)),
+                           credential_resolver=lambda ref: None, stream=True, on_event=events.append)
+        result = asyncio.run(handle.run())
+        self.assertEqual(result.failure.category, "constraint")
+        self.assertEqual(result.failure.detail, "zero_cost_unverified")
+        self.assertEqual(result.attempts, ())
+        self.assertIs(events[0].result, result)
 
     def test_stream_preflight_with_invalid_timeout_retains_configuration_failure(self):
         async def run():

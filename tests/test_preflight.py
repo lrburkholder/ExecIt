@@ -1,6 +1,6 @@
 import unittest
 
-from execit import Generation, Message, Request, Target, preflight
+from execit import Constraint, Generation, Message, Request, Target, preflight
 
 
 def request(**changes):
@@ -11,6 +11,24 @@ def request(**changes):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_preflight_checks_the_selected_stream_mode(self):
+        required = request(constraints=(Constraint.STREAMING,))
+        self.assertEqual(preflight(required).detail, "streaming_required")
+        self.assertIsNone(preflight(required, stream=True))
+        self.assertEqual(preflight(required, stream="false").category, "configuration")
+
+    def test_supported_requirement_cannot_mask_an_unknown_constraint(self):
+        failure = preflight(request(constraints=(Constraint.NON_STREAMING, "unknown")))
+        self.assertEqual(failure.detail, "unsupported_constraint")
+
+    def test_unknown_constraint_is_rejected_without_echoing_input(self):
+        for value in ("secret-constraint", "streaming", [], None):
+            with self.subTest(value=value):
+                failure = preflight(request(constraints=(value,)))
+                self.assertEqual(failure.category, "constraint")
+                self.assertEqual(failure.detail, "unsupported_constraint")
+                self.assertNotIn("secret-constraint", repr(failure))
+
     def test_valid_request_and_omitted_settings(self):
         self.assertIsNone(preflight(request()))
         self.assertIsNone(preflight(request(generation=Generation(temperature=0, max_output_tokens=1))))

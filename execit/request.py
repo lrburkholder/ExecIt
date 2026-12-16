@@ -1,6 +1,7 @@
 """Request boundary for the initial OpenAI Chat Completions target."""
 
 from dataclasses import dataclass
+from enum import Enum
 import math
 
 
@@ -24,13 +25,25 @@ class Generation:
     top_p: float | None = None
 
 
+class Constraint(Enum):
+    """Mandatory requirements for one execution, including all attempts."""
+
+    STREAMING = "streaming"
+    NON_STREAMING = "non_streaming"
+    NO_RETRIES = "no_retries"
+    TOOL_CALLS = "tool_calls"
+    LOCAL_ONLY = "local_only"
+    ZERO_COST = "zero_cost"
+    REMOTE_TERMINATION = "remote_termination"
+
+
 @dataclass(frozen=True)
 class Request:
     request_id: str
     target: Target
     messages: tuple[Message, ...]
     credential: str | None
-    constraints: tuple
+    constraints: tuple[Constraint, ...]
     generation: Generation = Generation()
     retry_allowance: int = 1
     timeout: float = 30
@@ -56,27 +69,53 @@ def _positive(value):
         return False
 
 
-def preflight(request: Request) -> Failure | None:
-    """Validate without resolving credentials or initiating a request."""
-    def fail(category):
-        return Failure(category, "Request failed preflight")
+def _constraint_error(request: Request, stream: bool) -> str | None:
+    """Return only fixed reason codes. Never copy untrusted constraint values."""
+    if any(type(item) is not Constraint for item in request.constraints):
+        return "unsupported_constraint"
+    if Constraint.STREAMING in request.constraints and Constraint.NON_STREAMING in request.constraints:
+        return "conflicting_stream_modes"
+    # Only an explicit None admits a requirement on this adapter.
+    decisions = {
+        Constraint.STREAMING: None if stream else "streaming_required",
+        Constraint.NON_STREAMING: None if not stream else "non_streaming_required",
+        Constraint.NO_RETRIES: None if request.retry_allowance == 0 else "retries_disallowed",
+        Constraint.TOOL_CALLS: "tool_calls_unsupported",
+        Constraint.LOCAL_ONLY: "locality_unverified",
+        Constraint.ZERO_COST: "zero_cost_unverified",
+        Constraint.REMOTE_TERMINATION: "remote_termination_unverified",
+    }
+    for item in request.constraints:
+        reason = decisions.get(item, "unsupported_constraint")
+        if reason is not None:
+            return reason
+    return None
 
-    if not isinstance(request.target, Target) or request.target.provider != "openai" or request.target.endpoint is not None:
+
+def preflight(request: Request, *, stream: bool = False) -> Failure | None:
+    """Validate without resolving credentials or initiating a request."""
+    def fail(category, detail=None):
+        return Failure(category, "Request failed preflight", detail=detail)
+
+    if not isinstance(request.target, Target) or request.target.provider != "openai":
         return fail("unsupported")
+    if request.target.endpoint is not None:
+        return fail("unsupported", "custom_endpoint_unsupported")
     if not isinstance(request.target.model, str) or not request.target.model:
         return fail("configuration")
     if not isinstance(request.request_id, str) or not request.request_id:
         return fail("configuration")
     if not isinstance(request.credential, str) or not request.credential:
-        return fail("configuration")
+        return fail("configuration", "credential_reference_required")
     if type(request.retry_allowance) is not int or request.retry_allowance < 0:
         return fail("configuration")
     if not _positive(request.timeout) or not _positive(request.cleanup_timeout):
         return fail("configuration")
-    if not isinstance(request.constraints, tuple):
+    if type(stream) is not bool or not isinstance(request.constraints, tuple):
         return fail("configuration")
-    if request.constraints:
-        return fail("constraint")
+    detail = _constraint_error(request, stream)
+    if detail is not None:
+        return fail("constraint", detail)
     if not isinstance(request.messages, tuple) or not request.messages:
         return fail("unsupported")
     if any(not isinstance(m, Message) or m.role not in ("system", "user", "assistant")
