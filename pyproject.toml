@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "execit"
+version = "0.0.0.dev0"
+description = "Application-independent governed model execution"
+requires-python = ">=3.14,<3.15"
+license = "MIT"
+dependencies = [
+    "pydantic-ai-slim[openai]==2.79.0",
+    "openai==3.65.0",
+    "httpx2==2.18.0",
+    "httpcore2==2.18.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["execit*"]
