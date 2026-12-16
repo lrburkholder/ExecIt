@@ -1,8 +1,32 @@
 # Direct inference regression suite
 
-This suite is the start of EXE-013. It is independent of Battalion and the EXE-004 prototype. Run it with `python -B -m unittest discover -s tests -v`. It requires only the Python standard library and binds the protocol double to `127.0.0.1`. The default run exercises the double and explicitly skips the contract cases until an implementation bridge is configured; skipped cases are **not** passing implementation or parity evidence. No paid service or real credential is required.
+This suite is independent of Battalion and the EXE-004 prototype. Run the
+standard-library fixture checks with
+`python -B -m unittest discover -s tests -p test_protocol_double.py -v`.
+The peer binds to `127.0.0.1`. Without an implementation bridge, discovery
+skips the direct contract cases. Skipped cases provide no implementation
+or parity evidence. No paid service or real credential is required.
 
 A **protocol double** is a controlled local HTTP peer. `test_protocol_double.py` checks that this test fixture itself records requests, serves scripted responses, interrupts a response, and holds a request until released. It does not exercise ExecIt. The **direct contract tests** use that fixture to exercise an actual ExecIt implementation via the bridge below, checking both the request sent and ExecIt's result, events and evidence. Passing the fixture tests alone does not demonstrate that ExecIt works.
+
+## EXE-012 constraint qualification
+
+Run the contract gate and the full suite from the repository root with the
+[development dependencies](../README.md#status-and-installation) installed.
+
+```powershell
+$env:PYTHONPATH = (Get-Location).Path
+$env:EXECIT_TEST_ADAPTER = 'support.execution_bridge'
+python -B tests/run_contract.py
+python -B -m unittest discover -s tests -v
+```
+
+The bridge maps the optional `constraints` tuple of enum values (for example
+`("streaming", "no_retries")`) to public `Constraint` members. The
+`unsupported_constraint` switch appends an unknown input. The bridge returns
+`failure_detail` from the actual failure and `cleanup_incomplete` from the handle.
+See the [decision matrix](../docs/exe-012-constraint-qualification.md) for
+the paired cases, targets and limits.
 
 ## EXE-014 bridge
 
