@@ -11,6 +11,16 @@ def request(**changes):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_explicit_free_model_routes_have_distinct_credential_modes(self):
+        local = Target("ollama", "qwen2.5:0.5b", "http://127.0.0.1:11434/v1")
+        hosted = Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1")
+        for target, reference in ((local, None), (hosted, "groq-key-ref")):
+            with self.subTest(target=target):
+                self.assertIsNone(preflight(request(target=target, credential=reference)))
+        self.assertEqual(preflight(request(target=local)).detail, "credential_not_allowed")
+        self.assertEqual(preflight(request(target=hosted, credential=None)).detail,
+                         "credential_reference_required")
+
     def test_preflight_checks_the_selected_stream_mode(self):
         required = request(constraints=(Constraint.STREAMING,))
         self.assertEqual(preflight(required).detail, "streaming_required")

@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from support.protocol_double import ProtocolDouble, Response
 
@@ -379,6 +380,173 @@ class DirectContractTests(unittest.TestCase):
             self.assertIsNone(result["input_tokens"])
             self.assertFalse(result["cleanup_incomplete"])
             self.assertIsNone(result["cost"])
+
+
+@unittest.skipUnless(BRIDGE, "EXE-024 requires the direct execution bridge")
+class FreeModelContractTests(unittest.TestCase):
+    local = dict(provider="ollama", model="qwen2.5:0.5b",
+                 custom_endpoint="http://127.0.0.1:11434/v1", credential=None)
+    hosted = dict(provider="groq", model="openai/gpt-oss-20b",
+                  custom_endpoint="https://api.groq.com/openai/v1", credential="synthetic-groq-key")
+    routes = (local, hosted)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bridge = importlib.import_module(BRIDGE)
+
+    def execute(self, server, route, **options):
+        return self.bridge.execute(server.url + "/v1", **(route | options))
+
+    def test_route_mismatch_and_unverified_guarantees_precede_resolution(self):
+        with ProtocolDouble([]) as server:
+            for route, other in (self.routes, self.routes[::-1]):
+                cases = [
+                    (dict(custom_endpoint=None), "unsupported_target"),
+                    (dict(custom_endpoint=other["custom_endpoint"]), "unsupported_target"),
+                    (dict(custom_endpoint=route["custom_endpoint"] + "?key=secret"), "unsupported_target"),
+                    (dict(custom_endpoint=server.url + "/v1"), "unsupported_target"),
+                    (dict(model=other["model"]), "unsupported_target"),
+                    (dict(constraints=("local_only",)), "locality_unverified"),
+                    (dict(constraints=("zero_cost",)), "zero_cost_unverified"),
+                    (dict(credential=other["credential"]), "credential_not_allowed" if route is self.local
+                     else "credential_reference_required"),
+                ]
+                for changes, detail in cases:
+                    with self.subTest(provider=route["provider"], changes=changes):
+                        result = self.execute(server, route, **changes)
+                        self.assertEqual(result["failure_detail"], detail)
+                        self.assertFalse(result["credential_resolved"])
+                        self.assertEqual(result["attempt_count"], 0)
+                        self.assertEqual(result["transport_urls"], [])
+                        self.assertNotIn("secret", repr(result))
+            self.assertEqual(server.requests, [])
+
+    def test_unusable_hosted_credential_never_reaches_transport(self):
+        with ProtocolDouble([]) as server:
+            for value in ("", "  ", "abc\r\nextra: value"):
+                with self.subTest(value=value):
+                    result = self.execute(server, self.hosted, credential=value)
+                    self.assertTrue(result["credential_resolved"])
+                    self.assertEqual(result["failure_category"], "configuration")
+                    self.assertEqual(result["attempt_count"], 0)
+                    self.assertEqual(result["transport_urls"], [])
+            self.assertEqual(server.requests, [])
+
+    def test_rejections_and_exhaustion_do_not_retry_or_redirect(self):
+        with ProtocolDouble([]) as other:
+            redirect = Response(307, {}, {"Location": other.url + "/v1/chat/completions"})
+            for route in self.routes:
+                # The pinned SDK reports a 307 as a generic provider failure.
+                cases = [(redirect, None),
+                         (Response(429, {"error": {"code": "insufficient_quota", "message": "exhausted"}},
+                                   {"Retry-After": "1"}), "quota"),
+                         (Response(429, {"error": {"code": "rate_limit_exceeded", "message": "slow down"}}),
+                          "rate_limit")]
+                if route is self.hosted:
+                    cases.append((Response(401, {"error": {"message": route["credential"]}}), "authentication"))
+                for response, detail in cases:
+                    with self.subTest(provider=route["provider"], detail=detail), ProtocolDouble(
+                            [response, Response(200, completion())]) as server:
+                        result = self.execute(server, route, retry_allowance=2)
+                        self.assertEqual(result["status"], "failed")
+                        self.assertEqual(result["failure_category"],
+                                         "authentication" if detail == "authentication" else "provider")
+                        self.assertEqual(result["failure_detail"], detail)
+                        self.assertEqual(result["attempt_count"], 1)
+                        self.assertEqual(result["attempts"][0]["failure_detail"], detail)
+                        self.assertIsNone(result["input_tokens"])
+                        self.assertIsNone(result["cost"])
+                        self.assertEqual(result["backoff_delays"], [])
+                        self.assertEqual(result["transport_urls"], [route["custom_endpoint"] + "/chat/completions"])
+                        self.assertEqual(len(server.requests), 1)
+                        self.assertEqual(server.requests[0].body["model"], route["model"])
+                        self.assertNotIn("synthetic-groq-key", repr(result))
+            self.assertEqual(other.requests, [])
+
+    def test_stream_cancellation_cleans_up_without_replay(self):
+        for route in self.routes:
+            with self.subTest(provider=route["provider"]), ProtocolDouble([Response(200, {}, hold=True)]) as server:
+                result = self.execute(server, route, stream=True, cancel_after_dispatch=server.request_received)
+                self.assertEqual(result["raised_error"], "cancelled")
+                self.assertEqual(result["status"], "cancelled")
+                self.assertFalse(result["cleanup_incomplete"])
+                self.assertEqual(result["attempt_count"], 1)
+                self.assertEqual(result["attempts"][0]["stream_state"], "interrupted")
+                self.assertEqual(result["attempts"][0]["outcome"], "cancelled")
+                self.assertEqual(len(server.requests), 1)
+
+    def test_retry_stays_on_route_and_interrupted_usage_stays_partial(self):
+        usage = dict(chunk({}), choices=[], usage={"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3})
+        data = event_stream([chunk({"role": "assistant", "content": "partial"}), usage], done=False)
+        response = Response(200, data, {"Content-Type": "text/event-stream"}, interrupt=True)
+        for route in self.routes:
+            with self.subTest(provider=route["provider"]), ProtocolDouble([response]) as server:
+                result = self.execute(server, route, stream=True, before_send_failures=1, retry_allowance=2)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["transport_urls"], [route["custom_endpoint"] + "/chat/completions"] * 2)
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(result["content_deltas"], ["partial"])
+                self.assertEqual(result["input_token_completeness"], "partial")
+                self.assertEqual(result["output_token_source"], "provider_reported")
+                self.assertIsNone(result["cost"])
+                first, second = result["attempts"]
+                self.assertIsNone(first["input_tokens"])
+                self.assertEqual(second["stream_state"], "interrupted")
+                self.assertEqual(second["reported_model"], "reported-model")
+                self.assertEqual((second["input_tokens"], second["output_tokens"]), (3, 0))
+
+    def test_explicit_route_headers_settings_and_evidence(self):
+        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        frames = [chunk({"role": "assistant", "content": "hel"}), chunk({"content": "lo"}),
+                  chunk({}, finish_reason="stop"), dict(chunk({}), choices=[], usage=usage)]
+        responses = (Response(200, dict(completion(usage), cost=0)),
+                     Response(200, event_stream(frames), {"Content-Type": "text/event-stream"}))
+        ambient = {"OPENAI_API_KEY": "ambient-key", "OPENAI_ORG_ID": "ambient-org",
+                   "OPENAI_PROJECT_ID": "ambient-project", "OPENAI_BASE_URL": "https://other.invalid/v1",
+                   "OPENAI_CUSTOM_HEADERS": "X-Secret: ambient-secret\nAuthorization: Bearer ambient"}
+        with patch.dict(os.environ, ambient):
+            for route in self.routes:
+                for stream, response in zip((False, True), responses):
+                    with self.subTest(route=route["provider"], stream=stream), ProtocolDouble([response]) as server:
+                        result = self.execute(server, route, stream=stream, temperature=0.25, max_output_tokens=128,
+                                              constraints=("streaming" if stream else "non_streaming",))
+                        self.assertEqual(result["status"], "completed", result)
+                        self.assertEqual(result["transport_urls"], [route["custom_endpoint"] + "/chat/completions"])
+                        self.assertEqual(len(server.requests), 1)
+                        self.check_wire(server.requests[0], route, stream, result["credential_resolved"])
+                        self.check_result(result, route, stream)
+
+    def check_wire(self, wire, route, stream, resolved):
+        self.assertEqual(wire.body["model"], route["model"])
+        self.assertEqual(wire.body["messages"], [{"role": "user", "content": "hello double"}])
+        self.assertIs(wire.body.get("stream", False), stream)
+        self.assertEqual(wire.body["temperature"], 0.25)
+        self.assertEqual(wire.body["max_completion_tokens"], 128)
+        self.assertNotIn("ambient", repr(wire.headers))
+        if route is self.local:
+            self.assertFalse(resolved)
+            self.assertNotIn("authorization", wire.headers)
+            self.assertNotIn("include_reasoning", wire.body)
+        else:
+            self.assertTrue(resolved)
+            self.assertEqual(wire.headers["authorization"], "Bearer synthetic-groq-key")
+            self.assertIs(wire.body["include_reasoning"], False)
+
+    def check_result(self, result, route, stream):
+        self.assertEqual(result["requested_provider"], route["provider"])
+        self.assertEqual(result["requested_model"], route["model"])
+        self.assertEqual(result["reported_model"], "reported-model")
+        self.assertEqual(result["response_id"], "response-1")
+        self.assertEqual(result["content"], "hello")
+        self.assertIsNone(result["cost"])
+        self.assertEqual(result["attempt_count"], 1)
+        attempt = result["attempts"][0]
+        self.assertEqual(attempt["reported_model"], "reported-model")
+        self.assertEqual((attempt["input_tokens"], attempt["output_tokens"]), (3, 2))
+        self.assertFalse(result["cleanup_incomplete"])
+        if stream:
+            self.assertEqual(result["content_deltas"], ["hel", "lo"])
+            self.assertTrue(result["terminal_matches_result"])
 
 
 if __name__ == "__main__":

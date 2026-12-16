@@ -21,6 +21,15 @@ The qualification pins are evidence of what was tested, not an automatically cho
 
 Free local and hosted model qualification is tracked in [EXE-024](https://github.com/lrburkholder/ExecIt/issues/24); [EXE-016](https://github.com/lrburkholder/ExecIt/issues/16) retains Battalion migration and parity verification. ChatGPT subscription sign-in, Codex, Claude Code and other coding-agent or subscription integrations are outside this initial direct-inference decision. A local protocol double is part of testing, not a claim of local-model support. Agent execution remains a separate concern.
 
+### EXE-024 scope update
+
+EXE-014 retains its fixed OpenAI endpoint. [EXE-024](../exe-024-free-model-qualification.md)
+adds two explicitly selected Chat Completions targets using the same backend.
+The Ollama route accepts only the selected loopback address and model. The
+Groq route requires its own credential reference. Neither permits arbitrary
+compatible servers. Current evidence is synthetic. EXE-016 owns the decision
+to adopt each route in Battalion and verify parity.
+
 ## Implementation consequences
 
 [EXE-009](https://github.com/lrburkholder/ExecIt/issues/9), [EXE-011](https://github.com/lrburkholder/ExecIt/issues/11), [EXE-013](https://github.com/lrburkholder/ExecIt/issues/13) and [EXE-014](https://github.com/lrburkholder/ExecIt/issues/14) should carry these requirements into the contracts, regression suite and implementation:

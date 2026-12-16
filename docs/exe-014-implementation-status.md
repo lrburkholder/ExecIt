@@ -20,7 +20,10 @@ package and exercised the installed adapter with a mock transport. The
 environment did not have Battalion installed. This does not establish
 authenticated provider behavior or support on other platforms.
 
-## Current public boundary
+## EXE-014 public boundary
+
+For the subsequent fixed Ollama and Groq routes, including the keyless
+exception to credential resolution, see [EXE-024](exe-024-free-model-qualification.md).
 
 `execit` exports `Request`, `Target`, `Message`, `Generation`, `Execution`,
 `Result`, `Failure`, `CallbackError`, `StreamEvent`, `TerminalEvent`, `Attempt`, and the evidence types. Construct an

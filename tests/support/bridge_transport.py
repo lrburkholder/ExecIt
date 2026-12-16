@@ -10,7 +10,7 @@ from execit._retry import BeforeSendFailure
 
 
 class LoopbackTransport(httpx2.AsyncBaseTransport):
-    def __init__(self, base_url, *, before_send_failures=0):
+    def __init__(self, base_url, *, provider="openai", before_send_failures=0):
         parsed = urlsplit(base_url)
         if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
                 or parsed.username is not None or parsed.password is not None
@@ -20,12 +20,19 @@ class LoopbackTransport(httpx2.AsyncBaseTransport):
         if type(before_send_failures) is not int or before_send_failures < 0:
             raise ValueError("Invalid failure count")
         self._base_url = base_url
+        self._expected_url = {
+            "openai": "https://api.openai.com/v1/chat/completions",
+            "ollama": "http://127.0.0.1:11434/v1/chat/completions",
+            "groq": "https://api.groq.com/openai/v1/chat/completions",
+        }[provider]
+        self.urls = []
         self._host = parsed.netloc
         self._remaining = before_send_failures
         self._transport = httpx2.AsyncHTTPTransport(retries=0, trust_env=False)
 
     async def handle_async_request(self, request):
-        if (request.method != "POST" or str(request.url) != "https://api.openai.com/v1/chat/completions"):
+        self.urls.append(str(request.url))
+        if request.method != "POST" or str(request.url) != self._expected_url:
             raise ValueError("Unexpected test request")
         if self._remaining:
             self._remaining -= 1

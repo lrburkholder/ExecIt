@@ -2,6 +2,10 @@
 
 ## Decision and scope
 
+> **Subsequent scope change.** The original deferral to EXE-016 below is
+> historical. [EXE-024](exe-024-free-model-qualification.md) owns free-model
+> implementation and qualification. EXE-016 owns Battalion migration and parity.
+
 **Decision:** [ADR 0001](adr/0001-direct-inference-backend.md) selects Pydantic AI Slim for ExecIt's initial direct-inference implementation. The owner accepted the limitations of this synthetic spike. The unmodified candidate loses or rejects partial usage in the tested configurations; narrow experiments preserve some evidence, but are not a production adapter. This does not establish that LiteLLM passes the same cases. Battalion's existing path is not migrated by this decision.
 
 The owner narrowed the initial target to **paid OpenAI API models authenticated with API credentials**. ChatGPT subscription sign-in, Codex, Claude Code and other coding-agent or subscription integrations are deferred. Local and hosted free-model qualification is assigned to [EXE-016](https://github.com/lrburkholder/ExecIt/issues/16). Battalion is pre-1.0, so retaining every existing provider or model is not an initial adoption requirement. The OpenAI-compatible loopback endpoint is a test double, not a commitment to ship local-provider support in EXE-004. The broader comparison below is retained as historical discovery; decide and document any removal of Battalion's existing routes when the integration is actually scoped. Reconcile applicable existing Battalion architecture decisions described in [EXE-002](exe-002-battalion-audit.md) before migration.

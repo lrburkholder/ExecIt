@@ -13,7 +13,7 @@ from support.bridge_transport import LoopbackTransport
 
 
 def execute(base_url, **options):
-    supported = {"credential", "constraints", "unsupported_constraint", "custom_endpoint", "retry_allowance",
+    supported = {"provider", "model", "credential", "constraints", "unsupported_constraint", "custom_endpoint", "retry_allowance",
                  "temperature", "max_output_tokens", "timeout", "ambient_endpoint",
                  "cancel_after_dispatch", "sink_error", "stream", "callback_error", "before_send_failures"}
     unsupported = set(options) - supported
@@ -23,7 +23,9 @@ def execute(base_url, **options):
     constraints = tuple(Constraint(name) for name in options.get("constraints", ()))
     if options.get("unsupported_constraint"):
         constraints += ("unsupported",)
-    request = Request("contract-test", Target("openai", "requested-model", options.get("custom_endpoint")),
+    target = Target(options.get("provider", "openai"), options.get("model", "requested-model"),
+                    options.get("custom_endpoint"))
+    request = Request("contract-test", target,
                       (Message("user", "hello double"),), "credential-ref" if secret is not None else None,
                       constraints,
                       generation=Generation(temperature=options.get("temperature"),
@@ -37,7 +39,8 @@ def execute(base_url, **options):
         raise RuntimeError("synthetic sink failure")
 
     async def run():
-        transport = LoopbackTransport(base_url, before_send_failures=options.get("before_send_failures", 0))
+        transport = LoopbackTransport(base_url, provider=target.provider,
+                                      before_send_failures=options.get("before_send_failures", 0))
         events = []
         def callback(event):
             events.append(event)
@@ -75,10 +78,13 @@ def execute(base_url, **options):
                 "status": report.status, "failure_category": report.failure.category if report.failure else None,
                 "failure_detail": report.failure.detail if report.failure else None,
                 "cleanup_incomplete": handle.cleanup_incomplete,
+                "requested_provider": report.requested_target.provider, "transport_urls": transport.urls,
                 "requested_model": report.requested_target.model, "reported_model": report.reported_model,
                 "response_id": report.response_id, "content": report.content,
                 "attempt_count": len(attempts), "attempts": [
                     {"ordinal": a.ordinal, "outcome": a.outcome, "input_tokens": a.input_tokens,
+                     "output_tokens": a.output_tokens, "reported_model": a.reported_model,
+                     "failure_detail": a.failure.detail if a.failure else None,
                      "stream_state": a.stream_state} for a in attempts],
                 "input_tokens": report.input_usage.value,
                 "output_tokens": report.output_usage.value,

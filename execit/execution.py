@@ -17,6 +17,12 @@ class CallbackError(Exception):
     """A caller callback failed; its original exception is not exposed."""
 
 
+def _valid_bearer_token(value):
+    """Reject empty tokens, control characters and whitespace before dispatch."""
+    return (type(value) is str and bool(value) and value.isascii()
+            and value.isprintable() and " " not in value)
+
+
 def _consume_task_outcome(task):
     try:
         task.result()
@@ -98,7 +104,7 @@ class Execution:
     local cancellation does not establish that remote execution has stopped.
     """
 
-    def __init__(self, request, *, credential_resolver, sink=None, stream=False, on_event=None, _transport=None,
+    def __init__(self, request, *, credential_resolver=None, sink=None, stream=False, on_event=None, _transport=None,
                  _sleep=asyncio.sleep):
         self.request = request
         self.credential_resolver = credential_resolver
@@ -191,6 +197,8 @@ class Execution:
                 resolver_finished = Event()
                 async def resolve():
                     nonlocal resolver_submitted
+                    if request.credential is None or self.credential_resolver is None:
+                        return None
                     if inspect.iscoroutinefunction(self.credential_resolver):
                         return await self.credential_resolver(request.credential)
                     def resolve_sync():
@@ -216,7 +224,7 @@ class Execution:
                     if resolver_submitted and not resolver_finished.is_set():
                         self.cleanup_incomplete = True
                     raise
-                if not isinstance(credential, str) or not credential:
+                if request.credential is not None and not _valid_bearer_token(credential):
                     failure = Failure("configuration", "Credential resolution failed", phase="credential")
                 else:
                     stage = "backend"

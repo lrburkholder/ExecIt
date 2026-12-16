@@ -7,11 +7,12 @@ initial consumer, not an architectural dependency. ExecIt is not a workflow
 engine or agent orchestration framework.
 
 The current implementation supports direct OpenAI Chat Completions requests
-with an explicit model and API credential reference. It can stream text and
-reasoning events, retain attempt and usage evidence, enforce an execution
-deadline, and report failures and cancellation. It rejects custom endpoints and
-checks mandatory constraints before credential resolution. Local and hosted free-model
-support is tracked separately in [EXE-024](https://github.com/lrburkholder/ExecIt/issues/24).
+and two experimental [Ollama and Groq routes](docs/exe-024-free-model-qualification.md).
+It can stream text and reasoning events, retain attempt and usage evidence,
+enforce an execution
+deadline, and report failures and cancellation. It checks the selected route
+and mandatory constraints before credential resolution. Only synthetic
+requests have been tested on the two new routes.
 
 ## Status and installation
 
@@ -67,6 +68,35 @@ async def main():
 
 asyncio.run(main())
 ```
+
+### Experimental local and hosted targets
+
+Select one exact target and its credential mode. These examples only construct
+requests and run offline checks.
+
+```python
+from execit import Message, Request, Target, preflight
+
+messages = (Message("user", "Give one example of condensation."),)
+local = Request(
+    request_id="local-example",
+    target=Target("ollama", "qwen2.5:0.5b", "http://127.0.0.1:11434/v1"),
+    messages=messages, credential=None, constraints=(), retry_allowance=0,
+)
+hosted = Request(
+    request_id="hosted-example",
+    target=Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1"),
+    messages=messages, credential="GROQ_API_KEY", constraints=(), retry_allowance=0,
+)
+assert preflight(local) is None
+assert preflight(hosted) is None
+```
+
+`Execution(local)` needs no resolver. For Groq, pass an explicit resolver such
+as `Execution(hosted, credential_resolver=os.environ.get)`. Running it sends
+messages to Groq and may incur charges depending on the account. Check the
+[setup, quota and verification limits](docs/exe-024-free-model-qualification.md)
+before running either request. OpenAI still rejects all endpoint overrides.
 
 ### Mandatory constraints
 

@@ -1,4 +1,4 @@
-"""Request boundary for the initial OpenAI Chat Completions target."""
+"""Request boundary for explicitly selected Chat Completions targets."""
 
 from dataclasses import dataclass
 from enum import Enum
@@ -10,6 +10,10 @@ class Target:
     provider: str
     model: str
     endpoint: str | None = None
+
+
+_OLLAMA = Target("ollama", "qwen2.5:0.5b", "http://127.0.0.1:11434/v1")
+_GROQ = Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1")
 
 
 @dataclass(frozen=True)
@@ -97,15 +101,22 @@ def preflight(request: Request, *, stream: bool = False) -> Failure | None:
     def fail(category, detail=None):
         return Failure(category, "Request failed preflight", detail=detail)
 
-    if not isinstance(request.target, Target) or request.target.provider != "openai":
+    target = request.target
+    if type(target) is not Target or type(target.provider) is not str:
         return fail("unsupported")
-    if request.target.endpoint is not None:
-        return fail("unsupported", "custom_endpoint_unsupported")
-    if not isinstance(request.target.model, str) or not request.target.model:
+    if type(target.model) is not str or not target.model:
         return fail("configuration")
+    if target.provider == "openai":
+        if target.endpoint is not None:
+            return fail("unsupported", "custom_endpoint_unsupported")
+    elif type(target.endpoint) is not str or target not in (_OLLAMA, _GROQ):
+        return fail("unsupported", "unsupported_target")
     if not isinstance(request.request_id, str) or not request.request_id:
         return fail("configuration")
-    if not isinstance(request.credential, str) or not request.credential:
+    if target == _OLLAMA:
+        if request.credential is not None:
+            return fail("configuration", "credential_not_allowed")
+    elif not isinstance(request.credential, str) or not request.credential.strip():
         return fail("configuration", "credential_reference_required")
     if type(request.retry_allowance) is not int or request.retry_allowance < 0:
         return fail("configuration")
