@@ -4,6 +4,7 @@ import json
 import io
 import logging
 import traceback
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ except ModuleNotFoundError as exc:
         raise
     httpx2 = None
 
-from execit import Execution, Generation, Message, Request, StreamEvent, Target
+from execit import Constraint, Execution, Generation, Message, Request, StreamEvent, Target
 from support.protocol_double import ProtocolDouble, Response
 
 
@@ -31,6 +32,30 @@ def completion(usage=None):
 
 @unittest.skipUnless(httpx2, "Pydantic AI and httpx2 are required for adapter tests")
 class AdapterTests(unittest.TestCase):
+    def test_execution_keeps_the_admitted_request_and_mode_during_resolution(self):
+        async def run(server):
+            request = Request("original", Target("openai", "requested-model"),
+                              (Message("user", "hello"),), "key-ref",
+                              (Constraint.NON_STREAMING, Constraint.NO_RETRIES), retry_allowance=0)
+
+            async def resolve(ref):
+                handle.request = replace(request, request_id="changed", target=Target("openai", "other"),
+                                         constraints=(), retry_allowance=1)
+                handle.stream = True
+                return "synthetic-key"
+
+            async with LoopbackTransport(server.url + "/v1") as transport:
+                handle = Execution(request, credential_resolver=resolve, _transport=transport)
+                result = await handle.run()
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(server.requests[0].body["model"], "requested-model")
+                self.assertFalse(server.requests[0].body.get("stream"))
+                self.assertEqual(result.request_id, "original")
+                self.assertEqual(result.status, "completed")
+
+        with ProtocolDouble([Response(200, completion())]) as server:
+            asyncio.run(run(server))
+
     def execute(self, server, **changes):
         request = Request("request-1", Target("openai", "requested-model"),
                           (Message("user", "hello double"),), "key-ref", (),

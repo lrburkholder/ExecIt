@@ -89,19 +89,87 @@ class DirectContractTests(unittest.TestCase):
                 self.assertNotIn(key, server.requests[0].body)
 
     def test_missing_credential_and_unsupported_constraint_fail_before_dispatch(self):
-        for options, category in [({"credential": None}, "configuration"),
-                                  ({"unsupported_constraint": True}, "constraint")]:
+        cases = [({"credential": None}, "configuration", "credential_reference_required"),
+                 ({"unsupported_constraint": True}, "constraint", "unsupported_constraint")]
+        for options, category, detail in cases:
             with self.subTest(options=options), ProtocolDouble([]) as server:
                 result = self.execute(server, **options)
                 self.assertEqual(result["status"], "failed")
                 self.assertEqual(result["failure_category"], category)
+                self.assertEqual(result["failure_detail"], detail)
+                self.assertFalse(result["credential_resolved"])
                 self.assertEqual(result["attempt_count"], 0)
                 self.assertEqual(server.requests, [])
+
+    def test_matching_constraints_reach_only_the_selected_target(self):
+        frames = [chunk({"role": "assistant", "content": "hello"}), chunk({}, finish_reason="stop")]
+        cases = [
+            ("streaming", True, Response(200, event_stream(frames), {"Content-Type": "text/event-stream"})),
+            ("non_streaming", False, Response(200, completion())),
+        ]
+        with ProtocolDouble([]) as other:
+            for mode, stream, response in cases:
+                with self.subTest(mode=mode), ProtocolDouble([response]) as server:
+                    result = self.execute(server, constraints=(mode, "no_retries"), stream=stream,
+                                          retry_allowance=0, ambient_endpoint=other.url + "/v1")
+                    self.assertEqual(result["status"], "completed")
+                    self.assertTrue(result["credential_resolved"])
+                    self.assertEqual(result["attempt_count"], 1)
+                    self.assertEqual(result["content"], "hello")
+                    self.assertEqual(len(server.requests), 1)
+                    request = server.requests[0]
+                    self.assertEqual(request.path, "/v1/chat/completions")
+                    self.assertEqual(request.body["model"], "requested-model")
+                    self.assertIs(request.body.get("stream", False), stream)
+                    self.assertEqual(other.requests, [])
+
+    def test_constraint_rejections_precede_credentials_and_dispatch(self):
+        cases = [
+            (("streaming",), False, "streaming_required"),
+            (("non_streaming",), True, "non_streaming_required"),
+            (("streaming", "non_streaming"), True, "conflicting_stream_modes"),
+            (("no_retries",), False, "retries_disallowed"),
+            (("tool_calls",), False, "tool_calls_unsupported"),
+            (("local_only",), False, "locality_unverified"),
+            (("non_streaming", "zero_cost"), False, "zero_cost_unverified"),
+            (("remote_termination",), False, "remote_termination_unverified"),
+        ]
+        with ProtocolDouble([]) as server:
+            for constraints, stream, detail in cases:
+                with self.subTest(constraints=constraints):
+                    result = self.execute(server, constraints=constraints, stream=stream)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["failure_category"], "constraint")
+                    self.assertEqual(result["failure_detail"], detail)
+                    self.assertFalse(result["credential_resolved"])
+                    self.assertEqual(result["attempt_count"], 0)
+                    self.assertEqual(server.requests, [])
+
+    def test_local_address_missing_key_and_zero_charge_do_not_verify_guarantees(self):
+        with ProtocolDouble([Response(200, dict(completion(), cost=0))]) as server:
+            for options, category, resolved in [
+                ({"custom_endpoint": server.url + "/v1"}, "unsupported", False),
+                ({"credential": ""}, "configuration", True),
+                ({"constraints": ("local_only",), "credential": ""}, "constraint", False),
+                ({"constraints": ("zero_cost",), "credential": ""}, "constraint", False),
+            ]:
+                with self.subTest(options=options):
+                    result = self.execute(server, **options)
+                    self.assertEqual(result["failure_category"], category)
+                    self.assertIs(result["credential_resolved"], resolved)
+                    self.assertEqual(result["attempt_count"], 0)
+                    self.assertIsNone(result["cost"])
+                    self.assertEqual(server.requests, [])
+            result = self.execute(server)
+            self.assertEqual(result["status"], "completed")
+            self.assertIsNone(result["cost"])
+            self.assertEqual(len(server.requests), 1)
 
     def test_custom_endpoint_is_rejected_before_credential_resolution(self):
         with ProtocolDouble([]) as server:
             result = self.execute(server, custom_endpoint="https://other.invalid/v1")
             self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["failure_detail"], "custom_endpoint_unsupported")
             self.assertEqual(result["attempt_count"], 0)
             self.assertFalse(result["credential_resolved"])
             self.assertEqual(server.requests, [])
@@ -181,7 +249,7 @@ class DirectContractTests(unittest.TestCase):
 
     def test_zero_retry_allowance_does_not_replay_qualified_failure(self):
         with ProtocolDouble([Response(200, completion())]) as server:
-            result = self.execute(server, retry_allowance=0, before_send_failures=1)
+            result = self.execute(server, constraints=("no_retries",), retry_allowance=0, before_send_failures=1)
             self.assertEqual(result["status"], "failed")
             self.assertEqual(result["attempt_count"], 1)
             self.assertEqual(server.requests, [])
@@ -309,6 +377,8 @@ class DirectContractTests(unittest.TestCase):
             self.assertEqual(len(server.requests), 1)
             self.assertEqual(result["sink_state"], "failed")
             self.assertIsNone(result["input_tokens"])
+            self.assertFalse(result["cleanup_incomplete"])
+            self.assertIsNone(result["cost"])
 
 
 if __name__ == "__main__":
