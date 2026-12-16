@@ -14,6 +14,7 @@ deadline, and report failures and cancellation. It checks the selected route
 and mandatory constraints before credential resolution. See the
 [live checks](docs/exe-024-free-model-qualification.md#live-ollama-checks)
 for the models tested locally. Groq has only been tested synthetically.
+[EXE-032](https://github.com/lrburkholder/ExecIt/issues/32) tracks the live Groq checks.
 
 ## Status and installation
 

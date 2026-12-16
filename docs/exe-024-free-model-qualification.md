@@ -1,8 +1,28 @@
 # EXE-024 · Local and hosted direct inference
 
 **2026-12-16.** The synthetic checks use a scripted HTTP peer. The live
-checks below use a local Ollama installation. Groq remains unverified
-against a live account.
+checks below use a local Ollama installation. Groq has synthetic coverage
+only. [EXE-032](https://github.com/lrburkholder/ExecIt/issues/32) tracks
+authenticated verification separately.
+
+## Independent consumer proof
+
+[EXE-017](https://github.com/lrburkholder/ExecIt/issues/17) closed with
+[Jobwright PR #5](https://github.com/lrburkholder/Jobwright/pull/5).
+Jobwright installed the `0.0.0.dev0` wheel from ExecIt commit `4ac1443`
+in a clean CPython 3.14.6 environment outside this checkout. With
+`PYTHONPATH` unset, `pip check` and all nine credential-free tests passed.
+The [Jobwright handoff](https://github.com/lrburkholder/Jobwright/blob/ade62e29dc88e7db1fed5d1187efb70491308fd0/docs/hand-off/exe-017-jobwright-proof-2026-12-16.md)
+records reproduction steps and a separate local Ollama observation.
+
+The installed adapter streamed two ordered fragments from a simulated Groq
+response. Jobwright validated the assessment and calculated the score.
+Requested and reported model names remained distinct, and missing input
+usage and cost stayed unknown. Adding `LOCAL_ONLY` returned
+`locality_unverified` with zero attempts and no additional credential lookup
+or transport call. The test harness depends on the adapter's current HTTPX2
+transport construction. Groq authentication remains untested. The conditional
+ACP example is deferred to [EXE-015](https://github.com/lrburkholder/ExecIt/issues/15).
 
 ## Target selection
 
@@ -57,6 +77,15 @@ at review were 10 requests/minute, 100 requests/day, 8,000 tokens/minute and
 No account quota, hosted server version, service tier or actual 429 payload
 was observed. A paid account can incur charges at this same URL. ExecIt has
 no way to infer the plan or the owner of a syntactically usable key.
+
+**[EXE-032](https://github.com/lrburkholder/ExecIt/issues/32) follow-up.**
+Resume with an explicitly authorized free-tier
+account. Record the account limits and installed versions, then check
+non-streaming output, ordered streaming, cancellation, cleanup, reported
+identity, finish reason and usage against the selected model. Keep secrets
+out of the evidence. Record any actual throttling separately from the
+synthetic quota test. The hosted check is independent of the Jobwright
+proof and ACP agent qualification.
 
 ## Live Ollama checks
 
@@ -172,7 +201,7 @@ deferral for free-model work. EXE-016 owns Battalion integration and parity.
 | Target | Verified here | Remaining work before adoption |
 | --- | --- | --- |
 | Ollama | Keyless fixed URL, both modes and shared controls above. See the per-model live checks for observed behavior. | Map Battalion's LiteLLM `ollama_chat/` naming and native base address explicitly. Verify any additional model and its generation settings separately. |
-| Groq | Fixed hosted URL, resolved bearer header, text request, synthetic error and stream handling | Verify account eligibility, model availability, response format, reasoning suppression, usage frames and quota errors on a real free account. Check Battalion transcript and credential mapping. |
+| Groq | Fixed hosted URL, resolved bearer header, text request, synthetic error and stream handling | EXE-032 owns authenticated verification. Check Battalion transcript and credential mapping in EXE-016. |
 
 For both, preserve unknown usage and cost in durable records. Reconcile
 Battalion's broader retries and policy classifications with ExecIt's limited
