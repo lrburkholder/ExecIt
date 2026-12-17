@@ -4,10 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "execit"
-version = "0.0.0.dev0"
-description = "Application-independent governed model execution"
+version = "0.1.0.dev0"
+description = "Run explicit model requests with mandatory constraints, streaming and execution evidence"
+readme = "README.md"
+authors = [{ name = "Luke Burkholder" }]
 requires-python = ">=3.14,<3.15"
 license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "pydantic-ai-slim[openai]==2.79.0",
     "openai==3.65.0",
@@ -15,5 +25,10 @@ dependencies = [
     "httpcore2==2.18.0",
 ]
 
+[project.urls]
+Repository = "https://github.com/lrburkholder/ExecIt"
+Issues = "https://github.com/lrburkholder/ExecIt/issues"
+
 [tool.setuptools.packages.find]
-include = ["execit*"]
+include = ["execit", "execit.*"]
+namespaces = false

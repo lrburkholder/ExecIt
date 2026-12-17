@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
 /ollama-results.jsonl
+/.venv/
+/build/
+/dist/
+/*.egg-info/

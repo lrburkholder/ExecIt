@@ -1,38 +1,44 @@
 # ExecIt
 
-ExecIt is an experimental Python library for governed AI model and agent
-execution. It provides application-independent execution mechanics and evidence;
-consumers retain policy, orchestration, roles and durable state. Battalion is an
-initial consumer, not an architectural dependency. ExecIt is not a workflow
-engine or agent orchestration framework.
+ExecIt runs one explicitly selected Chat Completions request. It checks
+mandatory constraints before resolving credentials, enforces a deadline and
+reports each attempt, including partial output and observed token counts.
+It never selects a model or falls back to another target.
 
-The current implementation supports direct OpenAI Chat Completions requests
-and two experimental [Ollama and Groq routes](docs/exe-024-free-model-qualification.md).
-It can stream text and reasoning events, retain attempt and usage evidence,
-enforce an execution
-deadline, and report failures and cancellation. It checks the selected route
-and mandatory constraints before credential resolution. See the
-[live checks](docs/exe-024-free-model-qualification.md#live-ollama-checks)
-for the models tested locally. Groq has only been tested synthetically.
-[EXE-032](https://github.com/lrburkholder/ExecIt/issues/32) tracks the live Groq checks.
+Your application owns workflow, roles, budgets, orchestration and persistence.
+ExecIt runs independently of Battalion. This build supports direct inference
+only. It provides no ACP client, tool execution or sandbox. It cannot isolate
+files, processes or network access, or guarantee where a server runs a model.
 
 ## Status and installation
 
-This is a pre-release implementation, not a published or qualified release.
-The development metadata currently targets Python 3.14 and pins Pydantic AI
-Slim 2.79.0, OpenAI 3.65.0, HTTPX2 2.18.0 and HTTPCore2 2.18.0. Synthetic tests have run on
-Windows with Python 3.14.6; authenticated provider behavior and other platforms
-remain unverified. The distribution name is provisional until PyPI accepts it.
+This development build is unpublished. The distribution name `execit` remains
+provisional until PyPI accepts it. See the
+[release checklist](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-018-release.md)
+for the outstanding Battalion parity check and package verification steps.
 
-To install the development checkout into a Python 3.14 virtual environment:
+From the repository root, install the checkout with Python 3.14.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-Installation resolves the pinned dependencies. The first release and final
-packaging are tracked in [EXE-018](https://github.com/lrburkholder/ExecIt/issues/18).
+Python 3.14 is the supported minor version. All three routes use Pydantic AI
+Slim 2.79.0 with its OpenAI extra, OpenAI 3.65.0, HTTPX2 2.18.0 and HTTPCore2
+2.18.0. No additional provider SDK or ExecIt extra is required. The tested
+environment is Windows 11 with CPython 3.14.6. Other environments are unverified.
+
+| Target | Authentication | Evidence |
+| --- | --- | --- |
+| OpenAI Chat Completions | Caller-resolved API key | Synthetic requests and responses only |
+| Ollama on loopback | Keyless | Synthetic tests and [local runs on Ollama 0.40.22](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks) |
+| Groq | Caller-resolved Groq API key | Synthetic only, [live verification pending](https://github.com/lrburkholder/ExecIt/issues/32) |
+
+Hosted routes accept a credential reference and a resolver. Keep secrets out
+of request IDs, model names and references. ExecIt does not provide interactive
+sign-in, subscription access or key storage. Synthetic checks cannot verify
+provider access, model availability, account limits or billing.
 
 ## Direct inference
 
@@ -44,7 +50,12 @@ It calls the OpenAI API and may incur charges.
 import asyncio
 import os
 
-from execit import Constraint, Execution, Message, Request, Target
+from execit import Constraint, Execution, Message, Request, StreamEvent, Target
+
+
+def show_text(event):
+    if isinstance(event, StreamEvent) and event.kind == "content":
+        print(event.text, end="", flush=True)
 
 
 async def main():
@@ -54,22 +65,32 @@ async def main():
         messages=(Message(role="user", content="Explain the water cycle briefly."),),
         credential="OPENAI_API_KEY",
         retry_allowance=0,
-        constraints=(Constraint.NO_RETRIES,),
+        constraints=(Constraint.STREAMING, Constraint.NO_RETRIES),
     )
-    handle = Execution(request, credential_resolver=os.environ.get)
+    handle = Execution(
+        request, credential_resolver=os.environ.get, stream=True, on_event=show_text
+    )
     result = await handle.run()
 
-    if result.failure is not None:
-        print("Execution failed:", result.failure.category, result.failure.detail)
-        return
-    print(result.content)
-    print("Provider finish reason:", result.finish_reason)
-    print("Input token evidence:", result.input_usage)
+    print()
+    print("Attempts:", len(result.attempts))
+    print("Requested and reported:", result.requested_identity, result.reported_model)
+    print("Token evidence:", result.input_usage, result.output_usage)
     print("Cost evidence:", result.cost_evidence)
+    failure = result.failure
+    if failure is not None:
+        print("Execution failed:", failure.category, failure.detail or failure.message)
+        return
+    print("Provider finish reason:", result.finish_reason)
 
 
 asyncio.run(main())
 ```
+
+Each handle runs once. For a single response, use `Constraint.NON_STREAMING`
+in place of `Constraint.STREAMING`, omit `stream` and `on_event`, and read
+`result.content`. A failed preflight or missing key yields zero attempts.
+Check `result.failure` even if the callback already displayed text.
 
 ### Experimental local and hosted targets
 
@@ -77,7 +98,9 @@ Select one exact target and its credential mode. These examples only construct
 requests and run offline checks.
 
 ```python
-from execit import Message, Request, Target, preflight
+from dataclasses import replace
+
+from execit import Constraint, Message, Request, Target, preflight
 
 messages = (Message("user", "Give one example of condensation."),)
 local = Request(
@@ -92,16 +115,20 @@ hosted = Request(
 )
 assert preflight(local) is None
 assert preflight(hosted) is None
+
+failure = preflight(replace(local, constraints=(Constraint.LOCAL_ONLY,)))
+assert failure is not None and failure.category == "constraint"
+assert failure.detail == "locality_unverified"
 ```
 
 `Execution(local)` needs no resolver. For Groq, pass an explicit resolver such
 as `Execution(hosted, credential_resolver=os.environ.get)`. Running it sends
 messages to Groq and may incur charges depending on the account. Check the
-[setup, quota and verification limits](docs/exe-024-free-model-qualification.md)
+[setup, quota and verification limits](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md)
 before running either request. OpenAI still rejects all endpoint overrides.
 
 The same local endpoint also accepts `qwen3.5:4b` and `qwen3.5:9b`.
-The [Ollama probe](docs/exe-024-free-model-qualification.md#live-ollama-checks)
+The [Ollama probe](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks)
 prints the response and saves each result for remote review.
 
 ### Mandatory constraints
@@ -117,51 +144,52 @@ you plan to use. It returns a `Failure` or `None`. Execution repeats the check.
 The current adapter rejects `TOOL_CALLS`, `LOCAL_ONLY`, `ZERO_COST` and
 `REMOTE_TERMINATION`. Inspect `failure.detail` for the reason. A local-looking
 address, missing key or reported zero charge cannot verify locality or prevent
-spending. ACP provides no filesystem or process isolation here. See the
-[constraint checks and evidence](docs/exe-012-constraint-qualification.md).
+spending. See the
+[constraint checks and evidence](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-012-constraint-qualification.md).
 
 ### Streaming and cancellation
 
 For streaming, pass `stream=True` and an `on_event` callback to `Execution`.
-Content and reasoning `StreamEvent` values carry `kind` and `text`; a final
+Content and reasoning `StreamEvent` values carry `kind` and `text`. A final
 `TerminalEvent` has `kind="terminal"` and carries the `result`. Synchronous
-callbacks run in a worker thread; asynchronous callbacks run on the event loop.
+callbacks run in a worker thread. Asynchronous callbacks run on the event loop.
 ExecIt waits for each callback before delivering the next event. The final result
 is also returned by `run()` and retained on the handle. Its ordered `output_parts`
-retain both content and reasoning fragments, including partial output on interruption;
+retain both content and reasoning fragments, including partial output on interruption.
 `content` remains the concatenated text content. Callback failures raise
-`CallbackError`; cancellation propagates after local cleanup. In those exceptional
+`CallbackError`. Cancellation propagates after local cleanup. In those exceptional
 cases, or when cleanup prevents terminal delivery, the retained report is available
-on the handle. A sink may receive evidence without generated content. A callback
-that continues after cancellation can be marked as incomplete cleanup;
+as `handle.report`. A sink may receive evidence without generated content. A callback
+that continues after cancellation can be marked as incomplete cleanup because
 synchronous worker threads cannot be forcibly stopped.
 
 The provider's finish reason is separate from execution status and may be
-unknown. Stream usage is retained as reported, but its completeness remains unknown
-when the coverage of its frames cannot be established. Unknown usage or cost stays
-unknown, rather than becoming zero. The current
-adapter does not calculate cost. Automatic retries are limited to the narrowly
-qualified before-send connection case described in the implementation status;
-ambiguous failures are not replayed. Local cancellation does not prove remote
+unknown. Stream usage is retained as reported. If the coverage of its frames
+cannot be established, completeness remains unknown. Missing counts and charges
+stay unknown. The adapter does not calculate cost. Automatic retries are limited
+to a verified connection failure before sending any request bytes.
+Ambiguous failures are never replayed. Local cancellation does not prove remote
 work or billing stopped. See
-the [implementation status](docs/exe-014-implementation-status.md) for the
+the [implementation status](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-014-implementation-status.md) for the
 supported subset, cleanup behavior and remaining qualification gaps.
 
 ## Tests and design
 
-The default tests use a loopback protocol double and synthetic credentials;
-they do not call a paid provider. With the development dependencies installed:
+The default tests use a loopback protocol double and synthetic credentials.
+Run both checks from the installed checkout. Neither calls a paid provider.
 
 ```powershell
+$env:EXECIT_TEST_ADAPTER = 'support.execution_bridge'
+.\.venv\Scripts\python.exe -B tests/run_contract.py
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```
 
-Direct-contract cases require the bridge; without it they are skipped, not
-counted as implementation evidence. See [tests/README.md](tests/README.md) for
-the bridge and gate. The [backend ADR](docs/adr/0001-direct-inference-backend.md),
-[direct inference contract](docs/exe-009-direct-inference-contract.md) and
-[execution evidence contract](docs/exe-011-execution-evidence-contract.md)
+Without the bridge, discovery skips the direct contract cases and the contract
+gate fails. See the [test guide](https://github.com/lrburkholder/ExecIt/blob/main/tests/README.md)
+for details. The [backend ADR](https://github.com/lrburkholder/ExecIt/blob/main/docs/adr/0001-direct-inference-backend.md),
+[direct inference contract](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-009-direct-inference-contract.md) and
+[execution evidence contract](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-011-execution-evidence-contract.md)
 describe the design and its boundaries.
 
-ExecIt is licensed under the [MIT License](LICENSE), copyright 2026 Luke
+ExecIt is licensed under the [MIT License](https://github.com/lrburkholder/ExecIt/blob/main/LICENSE), copyright 2026 Luke
 Burkholder. The repository is [lrburkholder/ExecIt](https://github.com/lrburkholder/ExecIt).
