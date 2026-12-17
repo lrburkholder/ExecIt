@@ -1,37 +1,15 @@
 """Backend-independent execution contract; see tests/README.md for the bridge."""
 
 import importlib
-import json
 import os
 import unittest
 from unittest.mock import patch
 
+from support.chat_completions import chunk, completion, event_stream, usage_chunk
 from support.protocol_double import ProtocolDouble, Response
 
 
 BRIDGE = os.environ.get("EXECIT_TEST_ADAPTER")
-
-
-def completion(usage=None):
-    payload = {
-        "id": "response-1", "object": "chat.completion", "created": 123,
-        "model": "reported-model", "choices": [{"index": 0,
-            "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
-    }
-    if usage is not None:
-        payload["usage"] = usage
-    return payload
-
-
-def event_stream(frames, *, done=True):
-    data = b"".join(("data: " + json.dumps(frame) + "\n\n").encode() for frame in frames)
-    return data + (b"data: [DONE]\n\n" if done else b"")
-
-
-def chunk(delta, *, finish_reason=None):
-    return {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-            "model": "reported-model", "choices": [{"index": 0,
-                "delta": delta, "finish_reason": finish_reason}]}
 
 
 @unittest.skipUnless(BRIDGE, "EXE-014 bridge not configured; no ExecIt implementation exists yet")
@@ -277,17 +255,10 @@ class DirectContractTests(unittest.TestCase):
 
     def test_stream_preserves_content_reasoning_and_final_usage(self):
         frames = [
-            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-             "model": "reported-model", "choices": [{"index": 0,
-                 "delta": {"role": "assistant", "reasoning_content": "think"}, "finish_reason": None}]},
-            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-             "model": "reported-model", "choices": [{"index": 0,
-                 "delta": {"content": "hello"}, "finish_reason": None}]},
-            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-             "model": "reported-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-             "model": "reported-model", "choices": [],
-             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+            chunk({"role": "assistant", "reasoning_content": "think"}),
+            chunk({"content": "hello"}),
+            chunk({}, finish_reason="stop"),
+            usage_chunk({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}),
         ]
         with ProtocolDouble([Response(200, event_stream(frames), {"Content-Type": "text/event-stream"})]) as server:
             result = self.execute(server, stream=True)
@@ -304,9 +275,7 @@ class DirectContractTests(unittest.TestCase):
             self.assertTrue(server.requests[0].body["stream"])
 
     def test_stream_usage_before_later_output_is_not_complete(self):
-        usage = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-                 "model": "reported-model", "choices": [],
-                 "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}}
+        usage = usage_chunk({"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3})
         frames = [usage, chunk({"role": "assistant", "content": "later"}), chunk({}, finish_reason="stop")]
         with ProtocolDouble([Response(200, event_stream(frames), {"Content-Type": "text/event-stream"})]) as server:
             result = self.execute(server, stream=True)
@@ -329,9 +298,7 @@ class DirectContractTests(unittest.TestCase):
             self.assertIsNone(result["output_tokens"])
 
     def test_interrupted_stream_preserves_observed_partial_usage(self):
-        usage_frame = {"id": "response-1", "object": "chat.completion.chunk", "created": 123,
-                       "model": "reported-model", "choices": [],
-                       "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}}
+        usage_frame = usage_chunk({"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3})
         stream = event_stream([chunk({"role": "assistant", "content": "partial"}), usage_frame], done=False)
         with ProtocolDouble([Response(200, stream, {"Content-Type": "text/event-stream"}, interrupt=True)]) as server:
             result = self.execute(server, stream=True)
@@ -478,7 +445,7 @@ class FreeModelContractTests(unittest.TestCase):
                 self.assertEqual(len(server.requests), 1)
 
     def test_retry_stays_on_route_and_interrupted_usage_stays_partial(self):
-        usage = dict(chunk({}), choices=[], usage={"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3})
+        usage = usage_chunk({"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3})
         data = event_stream([chunk({"role": "assistant", "content": "partial"}), usage], done=False)
         response = Response(200, data, {"Content-Type": "text/event-stream"}, interrupt=True)
         for route in self.routes:
@@ -500,7 +467,7 @@ class FreeModelContractTests(unittest.TestCase):
     def test_explicit_route_headers_settings_and_evidence(self):
         usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         frames = [chunk({"role": "assistant", "content": "hel"}), chunk({"content": "lo"}),
-                  chunk({}, finish_reason="stop"), dict(chunk({}), choices=[], usage=usage)]
+                  chunk({}, finish_reason="stop"), usage_chunk(usage)]
         responses = (Response(200, dict(completion(usage), cost=0)),
                      Response(200, event_stream(frames), {"Content-Type": "text/event-stream"}))
         ambient = {"OPENAI_API_KEY": "ambient-key", "OPENAI_ORG_ID": "ambient-org",
