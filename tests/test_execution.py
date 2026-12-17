@@ -5,14 +5,8 @@ from threading import Event
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
-from execit import Attempt, Constraint, Execution, Message, Request, StreamEvent, Target
-
-
-def make_request(**changes):
-    values = dict(request_id="request-1", target=Target("openai", "model"),
-                  messages=(Message("user", "hello"),), credential="key-ref", constraints=())
-    values.update(changes)
-    return Request(**values)
+from execit import Attempt, Constraint, Execution, StreamEvent, Target
+from support.execution_fixtures import make_request
 
 
 class ExecutionTests(unittest.TestCase):
@@ -76,6 +70,39 @@ class ExecutionTests(unittest.TestCase):
             self.assertNotIn("secret", repr(result))
         asyncio.run(run())
 
+    def test_sink_cancelling_itself_is_a_delivery_failure(self):
+        async def sink(report):
+            raise asyncio.CancelledError
+
+        handle = Execution(make_request(credential=None), sink=sink)
+        result = asyncio.run(handle.run())
+        self.assertIs(result, handle.report)
+        self.assertEqual(result.failure.phase, "preflight")
+        self.assertEqual(handle.sink_state, "failed")
+        self.assertFalse(handle.cleanup_incomplete)
+
+    def test_cancellation_during_sink_preserves_the_retained_outcome(self):
+        async def run():
+            entered = asyncio.Event()
+
+            async def sink(report):
+                entered.set()
+                await asyncio.Event().wait()
+
+            handle = Execution(make_request(credential=None), sink=sink)
+            task = asyncio.create_task(handle.run())
+            await asyncio.wait_for(entered.wait(), 1)
+            retained = handle.report
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertIs(handle.report, retained)
+            self.assertEqual(retained.failure.phase, "preflight")
+            self.assertEqual(handle.sink_state, "cancelled")
+            self.assertTrue(handle.cleanup_incomplete)
+
+        asyncio.run(run())
+
     def test_sink_ignoring_cancellation_does_not_block_cleanup_budget(self):
         async def run():
             release = asyncio.Event()
@@ -129,6 +156,33 @@ class ExecutionTests(unittest.TestCase):
             finally:
                 release.set()
                 await asyncio.sleep(0)
+        asyncio.run(run())
+
+    def test_cancellation_during_resolution_delivers_evidence_without_dispatch(self):
+        async def run():
+            entered = asyncio.Event()
+            events, reports = [], []
+
+            async def resolve(reference):
+                entered.set()
+                await asyncio.Event().wait()
+
+            handle = Execution(make_request(), credential_resolver=resolve, stream=True,
+                               on_event=events.append, sink=reports.append)
+            with patch("execit.execution._run_adapter", new=AsyncMock()) as adapter:
+                task = asyncio.create_task(handle.run())
+                await asyncio.wait_for(entered.wait(), 1)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                adapter.assert_not_awaited()
+            self.assertEqual(handle.report.status, "cancelled")
+            self.assertEqual(handle.report.failure.phase, "credential")
+            self.assertEqual(handle.report.attempts, ())
+            self.assertEqual(events, [])
+            self.assertEqual(reports, [handle.report])
+            self.assertFalse(handle.cleanup_incomplete)
+
         asyncio.run(run())
 
     def test_resolver_ignoring_cancellation_obeys_cleanup_budget(self):

@@ -4,18 +4,14 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 
+from . import _routes
+
 
 @dataclass(frozen=True)
 class Target:
     provider: str
     model: str
     endpoint: str | None = None
-
-
-_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/v1"
-_QWEN35_TARGETS = tuple(Target("ollama", name, _OLLAMA_ENDPOINT) for name in ("qwen3.5:4b", "qwen3.5:9b"))
-_OLLAMA_TARGETS = (Target("ollama", "qwen2.5:0.5b", _OLLAMA_ENDPOINT), *_QWEN35_TARGETS)
-_GROQ = Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1")
 
 
 @dataclass(frozen=True)
@@ -98,48 +94,74 @@ def _constraint_error(request: Request, stream: bool) -> str | None:
     return None
 
 
-def preflight(request: Request, *, stream: bool = False) -> Failure | None:
-    """Validate without resolving credentials or initiating a request."""
-    def fail(category, detail=None):
-        return Failure(category, "Request failed preflight", detail=detail)
+def _reject(category, detail=None):
+    return Failure(category, "Request failed preflight", detail=detail)
 
-    target = request.target
+
+def _validate_target(target: Target) -> _routes.Route | Failure:
     if type(target) is not Target or type(target.provider) is not str:
-        return fail("unsupported")
+        return _reject("unsupported")
     if type(target.model) is not str or not target.model:
-        return fail("configuration")
-    if target.provider == "openai":
-        if target.endpoint is not None:
-            return fail("unsupported", "custom_endpoint_unsupported")
-    elif type(target.endpoint) is not str or target not in (*_OLLAMA_TARGETS, _GROQ):
-        return fail("unsupported", "unsupported_target")
-    if not isinstance(request.request_id, str) or not request.request_id:
-        return fail("configuration")
-    if target in _OLLAMA_TARGETS:
-        if request.credential is not None:
-            return fail("configuration", "credential_not_allowed")
-    elif not isinstance(request.credential, str) or not request.credential.strip():
-        return fail("configuration", "credential_reference_required")
+        return _reject("configuration")
+    route = _routes.route_for(target)
+    if route is None:
+        detail = "custom_endpoint_unsupported" if target.provider == "openai" else "unsupported_target"
+        return _reject("unsupported", detail)
+    return route
+
+
+def _validate_credential(reference, route: _routes.Route) -> Failure | None:
+    if route.keyless:
+        if reference is not None:
+            return _reject("configuration", "credential_not_allowed")
+    elif not isinstance(reference, str) or not reference.strip():
+        return _reject("configuration", "credential_reference_required")
+    return None
+
+
+def _validate_controls(request: Request, stream: bool) -> Failure | None:
     if type(request.retry_allowance) is not int or request.retry_allowance < 0:
-        return fail("configuration")
+        return _reject("configuration")
     if not _positive(request.timeout) or not _positive(request.cleanup_timeout):
-        return fail("configuration")
+        return _reject("configuration")
     if type(stream) is not bool or not isinstance(request.constraints, tuple):
-        return fail("configuration")
+        return _reject("configuration")
     detail = _constraint_error(request, stream)
     if detail is not None:
-        return fail("constraint", detail)
-    if not isinstance(request.messages, tuple) or not request.messages:
-        return fail("unsupported")
-    if any(not isinstance(m, Message) or m.role not in ("system", "user", "assistant")
-           or not isinstance(m.content, str) for m in request.messages):
-        return fail("unsupported")
-    generation = request.generation
-    if not isinstance(generation, Generation):
-        return fail("unsupported")
-    if generation.max_output_tokens is not None and (type(generation.max_output_tokens) is not int or generation.max_output_tokens < 1):
-        return fail("configuration")
-    for value, upper in ((generation.temperature, 2), (generation.top_p, 1)):
-        if value is not None and (type(value) not in (int, float) or not 0 <= value <= upper or not math.isfinite(value)):
-            return fail("configuration")
+        return _reject("constraint", detail)
     return None
+
+
+def _validate_messages(messages) -> Failure | None:
+    if not isinstance(messages, tuple) or not messages:
+        return _reject("unsupported")
+    for message in messages:
+        if (not isinstance(message, Message) or message.role not in ("system", "user", "assistant")
+                or not isinstance(message.content, str)):
+            return _reject("unsupported")
+    return None
+
+
+def _validate_generation(generation: Generation) -> Failure | None:
+    if not isinstance(generation, Generation):
+        return _reject("unsupported")
+    limit = generation.max_output_tokens
+    if limit is not None and (type(limit) is not int or limit < 1):
+        return _reject("configuration")
+    for value, upper in ((generation.temperature, 2), (generation.top_p, 1)):
+        if value is not None and (type(value) not in (int, float) or not 0 <= value <= upper):
+            return _reject("configuration")
+    return None
+
+
+def preflight(request: Request, *, stream: bool = False) -> Failure | None:
+    """Return the first rejection without resolving credentials or initiating a request."""
+    route = _validate_target(request.target)
+    if isinstance(route, Failure):
+        return route
+    if not isinstance(request.request_id, str) or not request.request_id:
+        return _reject("configuration")
+    return (_validate_credential(request.credential, route)
+            or _validate_controls(request, stream)
+            or _validate_messages(request.messages)
+            or _validate_generation(request.generation))

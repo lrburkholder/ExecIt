@@ -16,6 +16,7 @@ except ModuleNotFoundError as exc:
     LoopbackTransport = None
 
 from execit import Execution, Message, Request, Target
+from support.chat_completions import chunk, event_stream
 from support.protocol_double import ProtocolDouble, Response
 
 
@@ -86,6 +87,52 @@ class RetryTests(unittest.TestCase):
             finally:
                 await transport.aclose()
         with ProtocolDouble([Response(200, {})]) as server:
+            asyncio.run(run(server))
+
+    def test_cancelled_stream_after_retry_keeps_both_attempts_and_partial_evidence(self):
+        frame = chunk({"role": "assistant", "content": "partial"}, response_id="response-2")
+        frame["usage"] = {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}
+        wire = event_stream([frame], done=False)
+
+        async def run(server):
+            received = asyncio.Event()
+            events, reports, resolved = [], [], []
+
+            async def callback(event):
+                events.append(event.kind)
+                received.set()
+                await asyncio.Event().wait()
+
+            def resolve(reference):
+                resolved.append(reference)
+                return "synthetic-key"
+
+            async with LoopbackTransport(server.url + "/v1", before_send_failures=1) as transport:
+                handle = Execution(self.request(), credential_resolver=resolve, stream=True,
+                                   on_event=callback, sink=reports.append, _transport=transport)
+                task = asyncio.create_task(handle.run())
+                await asyncio.wait_for(received.wait(), 5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertEqual(len(transport.urls), 2)
+            self.assertEqual(len(server.requests), 1)
+            self.assertEqual(resolved, ["credential"])
+            self.assertEqual(events, ["content"])
+            result = handle.report
+            self.assertEqual(result.failure.phase, "provider")
+            self.assertEqual(result.content, "partial")
+            self.assertEqual([(a.ordinal, a.outcome) for a in result.attempts],
+                             [(1, "failed"), (2, "cancelled")])
+            second = result.attempts[1]
+            self.assertEqual(second.stream_state, "interrupted")
+            self.assertEqual(second.identity_observations, (("reported-model", "response-2"),))
+            self.assertEqual(second.usage_observations, ((3, 0, 3),))
+            self.assertEqual(result.output_usage.included_attempts, (2,))
+            self.assertEqual(reports, [replace(result, content=None, output_parts=())])
+
+        with ProtocolDouble([Response(200, wire, {"Content-Type": "text/event-stream"},
+                                      hold_after_body=True)]) as server:
             asyncio.run(run(server))
 
     def test_retry_after_response_does_not_prove_non_execution(self):
