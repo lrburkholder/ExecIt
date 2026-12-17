@@ -211,7 +211,7 @@ class ExecutionTests(unittest.TestCase):
         asyncio.run(run())
 
     def test_missing_or_failed_credential_resolution_is_sanitized(self):
-        for resolver in (lambda ref: None, lambda ref: ""):
+        for resolver in (None, lambda ref: None, lambda ref: ""):
             with self.subTest(resolver=resolver):
                 async def run():
                     handle = Execution(make_request(), credential_resolver=resolver)

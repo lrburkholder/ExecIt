@@ -28,11 +28,30 @@ The bridge maps the optional `constraints` tuple of enum values (for example
 See the [decision matrix](../docs/exe-012-constraint-qualification.md) for
 the paired cases, targets and limits.
 
+## EXE-024 synthetic routes
+
+Run only the Ollama and Groq scenarios from the checkout with the development
+dependencies installed. Append a method name to the class name to run a
+single [scenario](../docs/exe-024-free-model-qualification.md#synthetic-checks).
+
+```powershell
+$env:PYTHONPATH = "$PWD;$PWD/tests"
+$env:EXECIT_TEST_ADAPTER = 'support.execution_bridge'
+python -B -m unittest -v test_direct_contract.FreeModelContractTests
+```
+
+The bridge accepts `provider` and `model` alongside `custom_endpoint`.
+`credential=None` passes no reference. Only the exact Ollama route accepts it.
+`transport_urls` records attempted URLs before the test transport checks the
+method and destination and forwards to the double. The report supplies
+`requested_provider` and each attempt's output count, reported model and
+failure detail. The existing gate runs these cases with the OpenAI cases.
+
 ## EXE-014 bridge
 
 `support.bridge_transport.LoopbackTransport` is a test-only building block for
 the bridge. It accepts only a numeric `127.0.0.1` HTTP endpoint and forwards
-only the standard OpenAI Chat Completions request to that endpoint. It can
+only a POST to the selected provider's fixed Chat Completions URL to that endpoint. It can
 inject a `BeforeSendFailure` before opening a connection. The execution
 adapter verifies the marker through the backend; this transport alone does not
 establish real connection behavior. Its tests
@@ -64,7 +83,7 @@ The initial scenarios adapt Battalion's pinned tests for [request settings and r
 | --- | --- |
 | Retry count and delay | Count every initiated attempt; retry only when non-execution is established. Broad retries and delay details need explicit reconciliation during EXE-016. |
 | Streaming content and reasoning | Assert ordered deltas, final usage and interruption. Qualification against real targets and Battalion transcript behavior remains in EXE-014 and EXE-016. |
-| Credentials and endpoints | Reject missing credentials, custom endpoints and redirects before unintended dispatch. Existing local, compatible and keyless routes are deferred to EXE-024. |
+| Credentials and endpoints | Check the OpenAI, Ollama and Groq rules separately. General compatible URLs and other keyless routes are unsupported. |
 | Usage, cost and identity | Preserve missing and partial counters, distinguish reported zero and keep requested and reported identity separate. Pricing estimates and durable historical records need additional integration coverage. |
 
 EXE-014 must run this suite against its real bridge and add cases as the concrete API and supported retry mechanisms are qualified, including `Retry-After`, conflicting observations, sink timeout and cleanup, secret-safe logs, unsupported message shapes, and any additional supported constraints. Reasoning support and any intentional differences from Battalion must be documented and qualified. EXE-024 and EXE-016 own additional free-model and migration parity tests. The local double does not prove authenticated provider behavior.

@@ -1,4 +1,4 @@
-"""Experimental single-attempt OpenAI adapter.
+"""Experimental single-attempt Chat Completions adapter.
 
 The caller must enforce preflight, deadlines, cleanup and evidence delivery.
 The transport parameter is a private test seam, not a supported endpoint API.
@@ -22,7 +22,7 @@ from pydantic_ai.messages import (ModelRequest, ModelResponse, SystemPromptPart,
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIStreamedResponse
 from pydantic_ai.providers.openai import OpenAIProvider
 
-from .request import Failure
+from .request import Failure, _GROQ, _OLLAMA_ENDPOINT, _OLLAMA_TARGETS, _QWEN35_TARGETS
 from ._retry import is_before_send
 from .evidence import Attempt, BackendIdentity
 from .events import OutputPart, StreamEvent
@@ -116,14 +116,38 @@ class _TrackingStream(httpx2.AsyncByteStream):
         await self._stream.aclose()
 
 
+class _CompatibleClient(AsyncOpenAI):
+    @property
+    def default_headers(self):
+        # Do not forward OpenAI organization, project or environment custom
+        # headers to another service. The SDK adds bearer auth separately.
+        return {"Accept": "application/json", "Content-Type": "application/json"}
+
+
+def _chat_client(target, credential, http):
+    # Use only fixed destinations, including when called through a test transport.
+    if target.provider == "openai":
+        return AsyncOpenAI(base_url="https://api.openai.com/v1", api_key=credential,
+                           max_retries=0, http_client=http)
+    if target in _OLLAMA_TARGETS:
+        # The SDK requires a value. The transport strips it before dispatch.
+        return _CompatibleClient(base_url=_OLLAMA_ENDPOINT, api_key="keyless", max_retries=0, http_client=http)
+    if target == _GROQ:
+        return _CompatibleClient(base_url=_GROQ.endpoint, api_key=credential, max_retries=0, http_client=http)
+    raise ValueError("Unsupported target")
+
+
 class _TrackingTransport(httpx2.AsyncBaseTransport):
     """Observe completion while retaining the caller's transport ownership."""
-    def __init__(self, transport, *, owned, tracker):
+    def __init__(self, transport, *, owned, tracker, keyless):
         self.transport = transport
         self.owned = owned
         self.tracker = tracker
+        self.keyless = keyless
 
     async def handle_async_request(self, request):
+        if self.keyless:
+            request.headers.pop("Authorization", None)
         response = await self.transport.handle_async_request(request)
         if self.tracker is not None:
             response.stream = _TrackingStream(response.stream, self.tracker)
@@ -184,7 +208,7 @@ class _ObservedStream(OpenAIStreamedResponse):
 
 def _safe_identity(value, credential):
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]{1,256}", value)
-            or credential in value):
+            or (credential is not None and credential in value)):
         return None
     return value
 
@@ -277,12 +301,16 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
                             ("top_p", request.generation.top_p)):
             if value is not None:
                 settings[name] = value
+        if request.target == _GROQ:
+            settings["extra_body"] = {"include_reasoning": False}
+        elif request.target in _QWEN35_TARGETS:
+            # Keep Qwen3.5 in text mode for both streaming and non-streaming calls.
+            settings["extra_body"] = {"reasoning_effort": "none"}
         client_transport = _TrackingTransport(
             transport if transport is not None else httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
-            owned=owned_transport, tracker=tracker)
+            owned=owned_transport, tracker=tracker, keyless=request.target in _OLLAMA_TARGETS)
         async with httpx2.AsyncClient(transport=client_transport, trust_env=False, follow_redirects=False) as http:
-            async with AsyncOpenAI(base_url="https://api.openai.com/v1", api_key=credential,
-                                   max_retries=0, http_client=http) as client:
+            async with _chat_client(request.target, credential, http) as client:
                 model = _ObservedModel(request.target.model, provider=OpenAIProvider(openai_client=client))
                 started = datetime.now(timezone.utc)
                 initiated = True

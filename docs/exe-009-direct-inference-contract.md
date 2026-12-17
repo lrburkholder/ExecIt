@@ -4,6 +4,11 @@ This is a design contract, not an implemented or released Python API. [EXE-014](
 
 ## Request
 
+[EXE-024](exe-024-free-model-qualification.md) extends the initial target and
+credential rules below. Its two additional routes each require an exact
+provider, model and base URL. Only the keyless Ollama target accepts
+`credential=None`. The OpenAI endpoint rule remains unchanged.
+
 See [EXE-012](exe-012-constraint-qualification.md) for implemented mandatory constraints, their scope and rejection reasons. Supply the execution's streaming mode to standalone preflight. Admission checks the selected adapter and request settings. It cannot establish remote model capabilities, location, billing or termination.
 
 The following names describe the required logical types and fields, not final import paths or a wire format. Each execution has one immutable request. Required means the caller supplies it; optional means absence is distinct from a zero, empty value or backend default.
