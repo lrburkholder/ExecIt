@@ -1,6 +1,6 @@
 # EXE-024 · Local and hosted direct inference
 
-**2026-12-16.** The synthetic checks use a scripted HTTP peer. The live
+**Updated 2026-12-17.** The synthetic checks use a scripted HTTP peer. The live
 checks below use a local Ollama installation. Groq has synthetic coverage
 only. [EXE-032](https://github.com/lrburkholder/ExecIt/issues/32) tracks
 authenticated verification separately.
@@ -32,26 +32,51 @@ ExecIt appends `/chat/completions` to the selected base URL.
 
 | Provider | Model | Required base URL | Credential |
 | --- | --- | --- | --- |
-| `ollama` | `qwen2.5:0.5b` | `http://127.0.0.1:11434/v1` | Explicit `None`. No resolver call or Authorization header. |
-| `ollama` | `qwen3.5:4b`, `qwen3.5:9b` | `http://127.0.0.1:11434/v1` | Same keyless mode. Each tag must be selected explicitly. |
+| `ollama` | Caller-supplied model name | `http://127.0.0.1:11434/v1` | Explicit `None`. No resolver call or Authorization header. |
 | `groq` | `openai/gpt-oss-20b` | `https://api.groq.com/openai/v1` | Opaque reference to a Groq key, resolved at execution. |
 
-Aliases, other tags, different ports, trailing slashes, query strings, hosted
-Ollama, routers and arbitrary compatible URLs are unsupported. A missing or
+Different ports, trailing slashes, query strings, hosted Ollama endpoints,
+routers and arbitrary compatible URLs are unsupported. A missing or
 mismatched endpoint fails preflight. The `openai/` prefix in the Groq model
 ID is part of the model name. ExecIt never selects another destination on
 error. The original `openai` provider still requires `endpoint=None` and
 uses only `https://api.openai.com/v1/chat/completions`.
 
-### Ollama
+### Ollama compatibility matrix
+
+Any model that serves the requested text Chat Completions messages, settings
+and response format through this endpoint can be used without a new ExecIt
+release. Pass a nonempty printable name without whitespace, including any
+namespace or tag. ExecIt sends it unchanged. Preflight does no model lookup.
+Ollama decides whether the name exists and the request is supported. A
+missing model can therefore fail at the provider after dispatch.
+
+| Requested name | Ollama version | Non-streaming | Streaming | Cancel and retain partial text | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| `qwen2.5:0.5b`, `library/qwen2.5:0.5b` | 0.40.23 | Pass | Pass | Pass | [Dec 17 live runs](../qualification/exe024/ollama-2026-12-17.jsonl), same weights under both names |
+| `qwen3.5:4b` | 0.40.22 | Pass | Pass | Pass | [Dec 16 live run](../qualification/exe024/ollama-2026-12-16.jsonl) |
+| `qwen3.5:9b` | 0.40.22 | Pass | Pass | Pass | [Dec 16 live run](../qualification/exe024/ollama-2026-12-16.jsonl) |
+| `team/custom-model:v2` | HTTP double | Pass | Pass | Pass | [Synthetic probe](../tests/test_ollama_probe.py) only |
+| `custom-alias`, `qwen3.5:latest`, `o1-mini:local`, `gpt-oss:20b` | HTTP double | Pass | Pass | Untested | [Synthetic request checks](../tests/test_direct_contract.py) only |
+| Other names | Unknown | Unverified | Unverified | Unverified | Accepted for dispatch, subject to the same request checks |
+
+The matrix records observations. ExecIt never reads it at runtime. To add
+live evidence, run the [probe](#live-ollama-checks) with the exact name,
+record the server version and model digest, and link the dated results here.
+Report failures and untested modes separately. A successful run covers only
+the tested settings and model revision.
+
+### Ollama setup
 
 Install [Ollama for Windows](https://docs.ollama.com/windows),
 start its local server and pull the selected tag. The
 [model catalog](https://ollama.com/library/qwen2.5:0.5b) lists a 398 MB
 Q4_K_M artifact. Record `ollama --version` and `ollama list` at test time
-because tags can change. On Qwen3.5, ExecIt sends
+because tags can change. Only for the exact names `qwen3.5:4b` and
+`qwen3.5:9b`, ExecIt sends
 [`reasoning_effort="none"`](https://docs.ollama.com/api/openai-compatibility)
-in both modes to request text without thinking output.
+in both modes to request text without thinking output. Other names, including
+aliases for those weights, use the server's default reasoning behavior.
 
 The [local compatibility API](https://docs.ollama.com/api/openai-compatibility)
 ignores the SDK key. ExecIt supplies a placeholder to the SDK and removes the
@@ -93,21 +118,22 @@ Run from the checkout on the machine hosting Ollama. A remote shell can
 invoke the probe without exposing the Ollama port. Use the Python environment
 with ExecIt's dependencies installed. The probe never downloads or deletes
 models. It appends a JSON line after each check, including a failed request,
-and returns a nonzero exit code if a check fails.
+and stops at the first failure with a nonzero exit code. The probe requires
+the reported name to match the requested name exactly. If a server reports
+a canonical name for an alias, inspect both fields in the saved result.
 
 ```powershell
 $env:OLLAMA_HOST = '127.0.0.1:11434'
 $output = Join-Path $PWD 'ollama-results.jsonl'
-$model = 'qwen3.5:4b'
-ollama pull $model
-if ($LASTEXITCODE -ne 0) { throw 'Model download failed' }
+ollama --version
+ollama list
+$model = 'qwen2.5:0.5b'  # Replace with the installed model you want to test.
 python -B -m qualification.exe024.ollama_probe $model --output $output
 Get-Content -LiteralPath $output | ForEach-Object { $_ | ConvertFrom-Json } |
     Format-Table model,mode,status,seconds,content -Wrap
 ```
 
-After reviewing the output, use `ollama rm qwen3.5:4b` if the download was
-temporary. Repeat with `$model = 'qwen3.5:9b'` and the same output path.
+Repeat with another name and the same output path to compare models.
 The file records timestamps, requested and reported models, output, token
 counts, timings and local cleanup. The normal and streamed requests use the
 same prompt, temperature zero, 48 output tokens, no retries and a 180-second
@@ -115,7 +141,14 @@ deadline. The third check deliberately cancels on the first content fragment.
 Elapsed time includes setup and possible model loading. This checks transport
 and reporting, not model quality or sustained throughput.
 
-On Windows 11 with Ollama 0.40.22 and an RTX 4060 Laptop GPU, the first
+**2026-12-17.** Ollama 0.40.23 served `qwen2.5:0.5b` (digest prefix
+`a8b0c5157701`) under both names in the matrix. The first three rows
+test the newly admitted `library/` name. The last six repeat both names
+after disabling OpenAI model-name heuristics for Ollama. Both completed
+modes reported 46 input and 30 output tokens. Cancellation retained `1`
+with unknown counts and completed local cleanup.
+
+**2026-12-16.** On Windows 11 with Ollama 0.40.22 and an RTX 4060 Laptop GPU, the first
 `qwen2.5:0.5b` request hit a 60-second deadline. A separate warm run with
 a 120-second deadline returned the numbers 1 through 10 in both modes
 (46 input and 30 output tokens), retained the first fragment on cancellation,
@@ -149,8 +182,8 @@ and HTTPCore2 2.18.0. The tests imported ExecIt from the checkout using
 these installed dependencies. Follow the [development install](../README.md#status-and-installation)
 and activate that environment first.
 
-**Results.** All 32 contract tests passed, including six route tests with
-multiple cases. All 129 tests in the full suite passed, including those 32.
+**Results on 2026-12-17.** All 32 contract tests passed, including six route tests with
+multiple cases. All 141 tests in the full suite passed, including those 32.
 Both runs had zero skips.
 
 Run from the repository root in PowerShell. No keys or servers are needed.
@@ -173,7 +206,7 @@ the OpenAI SDK, stream processing and the public execution handle.
 | Method in [FreeModelContractTests](../tests/test_direct_contract.py) | Observed result |
 | --- | --- |
 | `test_explicit_route_headers_settings_and_evidence` | Both modes sent the selected model, message, temperature and token limit. Ambient OpenAI headers and URL did not cross providers. The peer received only the selected credential mode. Ordered deltas formed the expected content. Requested and reported models stayed distinct. The attempt retained counts of 3 input and 2 output tokens. |
-| `test_route_mismatch_and_unverified_guarantees_precede_resolution` | Wrong endpoint, model or credential mode failed before resolution. Mandatory `LOCAL_ONLY` and `ZERO_COST` each produced a constraint failure with zero attempts and zero transport calls on both targets. |
+| `test_route_mismatch_and_unverified_guarantees_precede_resolution` | Wrong endpoint, unsupported Groq model or wrong credential mode failed before resolution. Mandatory `LOCAL_ONLY` and `ZERO_COST` each produced a constraint failure with zero attempts and zero transport calls on both targets. |
 | `test_unusable_hosted_credential_never_reaches_transport` | Empty, blank and malformed resolved keys failed configuration before any attempt. |
 | `test_rejections_and_exhaustion_do_not_retry_or_redirect` | A 307, a 429 with `insufficient_quota` and a 429 rate limit each stopped after one request. The other peer received nothing. Groq's synthetic 401 was sanitized. Neither quota nor rate-limit responses triggered backoff, substitution or replay. |
 | `test_retry_stays_on_route_and_interrupted_usage_stays_partial` | An injected failure before send allowed one retry on the same route. The interrupted stream retained partial text, identity and reported counts of 3 and 0. The first attempt's usage stayed unknown. No further replay occurred. |
@@ -193,6 +226,22 @@ See the [constraint decisions](exe-012-constraint-qualification.md) and
 requiring locality or zero cost must keep the corresponding constraint enabled.
 
 ## EXE-016 handoff
+
+**2026-12-17 follow-up.** With this checkout on `PYTHONPATH`, 22 of 23
+[Battalion integration cases at fb5d14e](https://github.com/lrburkholder/battalion/blob/fb5d14e5db539a5318c2f1be8adde9145d815754/tests/test_execit_client.py#L175)
+passed. The `unqualified-tag` case expects zero attempts for `ollama/other`.
+The adapter now sends `other` once to the scripted peer. Move that name
+to the successful request cases and keep a malformed endpoint in the
+rejection cases. Consumers that require a model allowlist must check it
+before calling ExecIt.
+
+A temporary copy of the Battalion tests exercised `other`,
+`team/custom-model:v2` and `o1-mini:local` in both success modes and
+replaced the rejected tag with a trailing slash on the endpoint. All 29
+cases passed against scripted responses. The Battalion checkout and its
+installed wheel were unchanged.
+
+### Original handoff
 
 [ADR 0001](adr/0001-direct-inference-backend.md) keeps the EXE-014 OpenAI
 boundary. EXE-024 supersedes the original [EXE-004](exe-004-direct-inference-qualification.md)

@@ -103,6 +103,8 @@ def _validate_target(target: Target) -> _routes.Route | Failure:
         return _reject("unsupported")
     if type(target.model) is not str or not target.model:
         return _reject("configuration")
+    if target.provider == "ollama" and (not target.model.isprintable() or " " in target.model):
+        return _reject("configuration")
     route = _routes.route_for(target)
     if route is None:
         detail = "custom_endpoint_unsupported" if target.provider == "openai" else "unsupported_target"

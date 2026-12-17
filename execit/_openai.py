@@ -58,6 +58,13 @@ class _TrackingStream(httpx2.AsyncByteStream):
         await self._stream.aclose()
 
 
+class _OllamaProvider(OpenAIProvider):
+    @staticmethod
+    def model_profile(model_name):
+        # OpenAI name heuristics can drop sampling settings or rewrite system roles.
+        return {"supports_inline_system_prompts": True}
+
+
 class _CompatibleClient(AsyncOpenAI):
     @property
     def default_headers(self):
@@ -397,7 +404,8 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
             owned=owned_transport, tracker=tracker, keyless=route.keyless)
         async with httpx2.AsyncClient(transport=client_transport, trust_env=False, follow_redirects=False) as http:
             async with _chat_client(route, credential, http) as client:
-                model = _ObservedModel(request.target.model, provider=OpenAIProvider(openai_client=client))
+                provider = _OllamaProvider if request.target.provider == "ollama" else OpenAIProvider
+                model = _ObservedModel(request.target.model, provider=provider(openai_client=client))
                 evidence.started = datetime.now(timezone.utc)
                 if on_attempt is not None:
                     on_attempt(evidence.started)

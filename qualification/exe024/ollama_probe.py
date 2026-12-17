@@ -62,10 +62,14 @@ async def run_probe(model, output, *, transport=None):
     return True
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=["qwen2.5:0.5b", "qwen3.5:4b", "qwen3.5:9b"])
+    parser.add_argument("model", help="Exact model name served by the loopback Ollama instance")
     parser.add_argument("--output", type=Path, required=True, help="Append one JSON line per check")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with args.output.open("a", encoding="utf-8") as output:
-        raise SystemExit(0 if asyncio.run(run_probe(args.model, output)) else 1)
+        return 0 if asyncio.run(run_probe(args.model, output)) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
