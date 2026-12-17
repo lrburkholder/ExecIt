@@ -25,8 +25,10 @@ Free local and hosted model qualification is tracked in [EXE-024](https://github
 
 EXE-014 retains its fixed OpenAI endpoint. [EXE-024](../exe-024-free-model-qualification.md)
 adds two explicitly selected Chat Completions providers using the same backend.
-The Ollama route accepts only the selected loopback address and listed tags. The
-Groq route requires its own credential reference. Neither permits arbitrary
+The keyless Ollama route fixes the loopback address and passes through the
+caller's model name. The [compatibility matrix](../exe-024-free-model-qualification.md#ollama-compatibility-matrix)
+records test evidence independently of model admission. Groq fixes both
+the address and model and requires its own credential reference. Neither permits arbitrary
 compatible servers. Groq evidence is synthetic. EXE-016 owns the decision
 to adopt each route in Battalion and verify parity.
 

@@ -28,6 +28,11 @@ class InstallMetadataTests(unittest.TestCase):
         self.assertIn("LICENSE", self.project.get("license-files", []))
         self.assertEqual(self.project["urls"]["Repository"], "https://github.com/lrburkholder/ExecIt")
 
+    def test_readme_install_command_matches_distribution_version(self):
+        description = (ROOT / "README.md").read_text(encoding="utf-8")
+        pins = re.findall(r'python -m pip install "execit==([^"]+)"', description)
+        self.assertEqual(pins, [self.project["version"]])
+
     def test_package_description_links_work_outside_the_repository(self):
         self.assertEqual(self.project.get("readme"), "README.md")
         description = (ROOT / self.project["readme"]).read_text(encoding="utf-8")

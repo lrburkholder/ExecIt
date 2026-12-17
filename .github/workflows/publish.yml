@@ -1,0 +1,85 @@
+name: Verify and publish ExecIt
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact version to publish from main (for example, 0.1.0)
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Build the wheel from the source distribution
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Install and test the artifacts outside the checkout
+        env:
+          EXECIT_TEST_ADAPTER: support.execution_bridge
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])"
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and
+              ($version -cne $env:REQUESTED_VERSION -or $version -notmatch '^\d+\.\d+\.\d+$')) {
+            throw "Expected an exact release version matching $version"
+          }
+          $wheel = Get-Item -LiteralPath "dist/execit-$version-py3-none-any.whl"
+          $source = Get-Item -LiteralPath "dist/execit-$version.tar.gz"
+          $check = Join-Path $env:RUNNER_TEMP 'release-check'
+          python -m venv "$check/venv"
+          $python = Join-Path $check 'venv/Scripts/python.exe'
+          & $python -m pip install $wheel.FullName
+          & $python -m pip check
+          & $python -I -m tarfile -e $source.FullName $check
+          Set-Location "$check/execit-$version"
+          & $python -I -B -c "import execit, sys, pathlib, importlib.metadata as m; assert m.version('execit') == sys.argv[1] and pathlib.Path(execit.__file__).is_relative_to(sys.prefix)" $version
+          & $python -E -B tests/run_contract.py
+          @'
+          import unittest
+          suite = unittest.defaultTestLoader.discover('tests')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit(1)
+          '@ | & $python -E -B -
+          $artifacts = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/verified"
+          Copy-Item -LiteralPath $wheel.FullName, $source.FullName -Destination $artifacts
+          Get-FileHash -Path "$artifacts/*" | Format-List | Out-String >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: execit-distributions
+          path: ${{ runner.temp }}/verified/
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'lrburkholder/ExecIt'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/execit/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: execit-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

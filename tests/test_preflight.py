@@ -30,6 +30,12 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertEqual(preflight(request(target=target)).category, category)
 
+    def test_ollama_rejects_missing_or_malformed_model_names(self):
+        for model in (None, [], "", "  ", "model name", "name\n", "name\x00"):
+            with self.subTest(model=model):
+                target = Target("ollama", model, "http://127.0.0.1:11434/v1")
+                self.assertEqual(preflight(request(target=target, credential=None)).category, "configuration")
+
     def test_explicit_free_model_routes_have_distinct_credential_modes(self):
         local = Target("ollama", "qwen2.5:0.5b", "http://127.0.0.1:11434/v1")
         hosted = Target("groq", "openai/gpt-oss-20b", "https://api.groq.com/openai/v1")

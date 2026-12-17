@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "execit"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Run explicit model requests with mandatory constraints, streaming and execution evidence"
 readme = "README.md"
 authors = [{ name = "Luke Burkholder" }]

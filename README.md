@@ -12,12 +12,15 @@ files, processes or network access, or guarantee where a server runs a model.
 
 ## Status and installation
 
-This development build is unpublished. The distribution name `execit` remains
-provisional until PyPI accepts it. See the
-[release checklist](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-018-release.md)
-for the outstanding Battalion parity check and package verification steps.
+Use Python 3.14 in a virtual environment. Once the
+[first release](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-018-release.md)
+is available on PyPI, install the pinned version with
 
-From the repository root, install the checkout with Python 3.14.
+```powershell
+python -m pip install "execit==0.1.0"
+```
+
+For development or before publication, install from the repository root.
 
 ```powershell
 python -m venv .venv
@@ -32,7 +35,7 @@ environment is Windows 11 with CPython 3.14.6. Other environments are unverified
 | Target | Authentication | Evidence |
 | --- | --- | --- |
 | OpenAI Chat Completions | Caller-resolved API key | Synthetic requests and responses only |
-| Ollama on loopback | Keyless | Synthetic tests and [local runs on Ollama 0.40.22](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks) |
+| Ollama on loopback | Keyless | [Model compatibility matrix](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#ollama-compatibility-matrix) with synthetic and live results |
 | Groq | Caller-resolved Groq API key | Synthetic only, [live verification pending](https://github.com/lrburkholder/ExecIt/issues/32) |
 
 Hosted routes accept a credential reference and a resolver. Keep secrets out
@@ -127,9 +130,14 @@ messages to Groq and may incur charges depending on the account. Check the
 [setup, quota and verification limits](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md)
 before running either request. OpenAI still rejects all endpoint overrides.
 
-The same local endpoint also accepts `qwen3.5:4b` and `qwen3.5:9b`.
-The [Ollama probe](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks)
-prints the response and saves each result for remote review.
+For Ollama, replace `qwen2.5:0.5b` with a model name from `ollama list`. New
+models that support text Chat Completions need no ExecIt release. Keep the
+loopback URL and `credential=None`. ExecIt sends the name unchanged. Preflight
+doesn't check whether the model is installed or supports your settings.
+Use the [compatibility matrix](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#ollama-compatibility-matrix)
+to see which models have live results, or run the
+[Ollama probe](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks)
+against your own model.
 
 ### Mandatory constraints
 

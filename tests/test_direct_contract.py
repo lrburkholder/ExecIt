@@ -355,7 +355,8 @@ class FreeModelContractTests(unittest.TestCase):
                  custom_endpoint="http://127.0.0.1:11434/v1", credential=None)
     hosted = dict(provider="groq", model="openai/gpt-oss-20b",
                   custom_endpoint="https://api.groq.com/openai/v1", credential="synthetic-groq-key")
-    routes = (local, dict(local, model="qwen3.5:4b"), dict(local, model="qwen3.5:9b"), hosted)
+    routes = (local, dict(local, model="qwen3.5:4b"), dict(local, model="qwen3.5:9b"),
+              dict(local, model="team/custom-model:v2"), hosted)
 
     @classmethod
     def setUpClass(cls):
@@ -373,13 +374,13 @@ class FreeModelContractTests(unittest.TestCase):
                     (dict(custom_endpoint=other["custom_endpoint"]), "unsupported_target"),
                     (dict(custom_endpoint=route["custom_endpoint"] + "?key=secret"), "unsupported_target"),
                     (dict(custom_endpoint=server.url + "/v1"), "unsupported_target"),
-                    (dict(model=other["model"]), "unsupported_target"),
-                    (dict(model="qwen3.5:latest"), "unsupported_target"),
                     (dict(constraints=("local_only",)), "locality_unverified"),
                     (dict(constraints=("zero_cost",)), "zero_cost_unverified"),
                     (dict(credential=other["credential"]), "credential_reference_required" if route is self.hosted
                      else "credential_not_allowed"),
                 ]
+                if route is self.hosted:
+                    cases.append((dict(model=self.local["model"]), "unsupported_target"))
                 for changes, detail in cases:
                     with self.subTest(provider=route["provider"], changes=changes):
                         result = self.execute(server, route, **changes)
@@ -474,9 +475,10 @@ class FreeModelContractTests(unittest.TestCase):
                    "OPENAI_PROJECT_ID": "ambient-project", "OPENAI_BASE_URL": "https://other.invalid/v1",
                    "OPENAI_CUSTOM_HEADERS": "X-Secret: ambient-secret\nAuthorization: Bearer ambient"}
         with patch.dict(os.environ, ambient):
-            for route in self.routes:
+            aliases = ("qwen3.5:latest", "custom-alias", "o1-mini:local", "gpt-oss:20b")
+            for route in self.routes + tuple(dict(self.local, model=name) for name in aliases):
                 for stream, response in zip((False, True), responses):
-                    with self.subTest(route=route["provider"], stream=stream), ProtocolDouble([response]) as server:
+                    with self.subTest(model=route["model"], stream=stream), ProtocolDouble([response]) as server:
                         result = self.execute(server, route, stream=stream, temperature=0.25, max_output_tokens=128,
                                               constraints=("streaming" if stream else "non_streaming",))
                         self.assertEqual(result["status"], "completed", result)
@@ -496,7 +498,7 @@ class FreeModelContractTests(unittest.TestCase):
             self.assertFalse(resolved)
             self.assertNotIn("authorization", wire.headers)
             self.assertNotIn("include_reasoning", wire.body)
-            if route["model"].startswith("qwen3.5:"):
+            if route["model"] in ("qwen3.5:4b", "qwen3.5:9b"):
                 self.assertEqual(wire.body["reasoning_effort"], "none")
             else:
                 self.assertNotIn("reasoning_effort", wire.body)
