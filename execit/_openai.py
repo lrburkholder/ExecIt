@@ -225,8 +225,11 @@ def _map_request(request, route):
                         ("top_p", request.generation.top_p)):
         if value is not None:
             settings[name] = value
-    if route.extra_body:
-        settings["extra_body"] = dict(route.extra_body)
+    extra_body = dict(route.extra_body)
+    if request.generation.reasoning_effort is not None:
+        extra_body["reasoning_effort"] = request.generation.reasoning_effort.value
+    if extra_body:
+        settings["extra_body"] = extra_body
     return messages, settings
 
 

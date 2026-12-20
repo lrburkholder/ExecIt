@@ -8,7 +8,7 @@ import time
 from threading import Event
 from uuid import uuid4
 
-from .request import Failure, Target, _positive, preflight
+from .request import Failure, Generation, ReasoningEffort, Target, _positive, preflight
 from .evidence import Attempt, BackendIdentity, CostEvidence, RequestedIdentity, summarize_tokens
 from .events import OutputPart, TerminalEvent
 
@@ -58,6 +58,8 @@ class Result:
     backend: BackendIdentity | None = None
     finish_reason: str | None = None
     output_parts: tuple[OutputPart, ...] = ()
+    requested_reasoning_effort: ReasoningEffort | None = None
+    observed_reasoning_effort: None = None
 
     @property
     def input_token_completeness(self):
@@ -296,6 +298,9 @@ class _Run:
             attempts = (*attempts, unfinished)
         target = self.request.target
         safe_target = Target(target.provider, target.model) if isinstance(target, Target) else None
+        generation = self.request.generation
+        effort = generation.reasoning_effort if isinstance(generation, Generation) else None
+        safe_effort = effort if type(effort) is ReasoningEffort else None
         return Result(
             self.request.request_id, uuid4().hex, result.status if result is not None else status,
             safe_target, self.started, datetime.now(timezone.utc), attempts, failure,
@@ -305,6 +310,7 @@ class _Run:
             backend=getattr(result, "backend", None),
             finish_reason=getattr(result, "finish_reason", None),
             output_parts=getattr(result, "output_parts", ()),
+            requested_reasoning_effort=safe_effort,
         )
 
     async def dispatch_event(self, event, *, allow_after_stop=False):

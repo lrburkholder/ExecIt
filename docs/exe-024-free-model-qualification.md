@@ -75,8 +75,28 @@ Q4_K_M artifact. Record `ollama --version` and `ollama list` at test time
 because tags can change. Only for the exact names `qwen3.5:4b` and
 `qwen3.5:9b`, ExecIt sends
 [`reasoning_effort="none"`](https://docs.ollama.com/api/openai-compatibility)
-in both modes to request text without thinking output. Other names, including
-aliases for those weights, use the server's default reasoning behavior.
+in both modes to request text without thinking output. When the explicit
+setting is omitted, other names, including aliases for those weights, use the
+server's default reasoning behavior.
+
+Callers can explicitly set `Generation(reasoning_effort=ReasoningEffort.NONE)`
+for any model at the fixed Ollama endpoint; other providers and values fail
+preflight. Selecting it asserts that the caller has qualified the setting for
+their model and server. Both streaming and non-streaming dispatch for the
+canonical name, the reported alias, and an arbitrary custom alias are checked
+with a synthetic transport using Pydantic AI Slim 2.79.0,
+OpenAI 3.65.0, HTTPX2 2.18.0, and HTTPCore2 2.18.0. The canonical names had
+the live observations above on Ollama 0.40.22 with the existing default;
+the explicit alias has only synthetic dispatch coverage. Jobwright observed
+the alias and canonical name resolving to the same digest on Ollama 0.40.24,
+but did not establish that the setting was honored. A model name is not proof
+of installed weights or server capability: tags can change and the caller must
+qualify its own deployment. ExecIt cannot fail closed against an Ollama server
+that silently ignores this field; this option requests a setting rather than
+enforcing a guarantee. The result and
+content-free sink report the typed caller request separately from the always
+unknown observed setting. An accepted request or successful completion does
+not prove that Ollama applied it.
 
 The [local compatibility API](https://docs.ollama.com/api/openai-compatibility)
 ignores the SDK key. ExecIt supplies a placeholder to the SDK and removes the
