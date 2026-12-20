@@ -139,6 +139,19 @@ to see which models have live results, or run the
 [Ollama probe](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#live-ollama-checks)
 against your own model.
 
+To request the qualified Ollama reasoning setting explicitly, set
+`generation=Generation(reasoning_effort=ReasoningEffort.NONE)` (import both
+types from `execit`). It is accepted for any model name at the fixed Ollama
+endpoint. Other values and routes fail preflight. Selecting it asserts that
+you have qualified the setting for your model and server; ExecIt sends the
+name unchanged and cannot verify the installed model or whether the server
+honors the setting. Do not use it as a guarantee that reasoning is disabled.
+`result.requested_reasoning_effort` records the explicit caller
+request, even on rejection; `result.observed_reasoning_effort` is `None`
+because provider compliance is not observed. Omitting the setting preserves
+the existing exact-name defaults. See the
+[qualification limits](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#ollama-compatibility-matrix).
+
 ### Mandatory constraints
 
 Use `constraints=()` for the standard admission checks alone. Each additional

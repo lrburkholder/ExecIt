@@ -20,11 +20,18 @@ class Message:
     content: str
 
 
+class ReasoningEffort(Enum):
+    """Explicit reasoning settings for a caller-qualified target."""
+
+    NONE = "none"
+
+
 @dataclass(frozen=True)
 class Generation:
     max_output_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class Constraint(Enum):
@@ -144,7 +151,7 @@ def _validate_messages(messages) -> Failure | None:
     return None
 
 
-def _validate_generation(generation: Generation) -> Failure | None:
+def _validate_generation(generation: Generation, target: Target) -> Failure | None:
     if not isinstance(generation, Generation):
         return _reject("unsupported")
     limit = generation.max_output_tokens
@@ -153,6 +160,12 @@ def _validate_generation(generation: Generation) -> Failure | None:
     for value, upper in ((generation.temperature, 2), (generation.top_p, 1)):
         if value is not None and (type(value) not in (int, float) or not 0 <= value <= upper):
             return _reject("configuration")
+    effort = generation.reasoning_effort
+    if effort is not None:
+        if type(effort) is not ReasoningEffort:
+            return _reject("unsupported", "reasoning_effort_unsupported")
+        if not _routes.supports_reasoning_effort(target, effort.value):
+            return _reject("unsupported", "reasoning_effort_unsupported")
     return None
 
 
@@ -166,4 +179,4 @@ def preflight(request: Request, *, stream: bool = False) -> Failure | None:
     return (_validate_credential(request.credential, route)
             or _validate_controls(request, stream)
             or _validate_messages(request.messages)
-            or _validate_generation(request.generation))
+            or _validate_generation(request.generation, request.target))

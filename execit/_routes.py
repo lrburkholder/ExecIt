@@ -17,6 +17,12 @@ _QWEN35 = Route(_OLLAMA_URL, keyless=True, extra_body=(("reasoning_effort", "non
 _GROQ = Route("https://api.groq.com/openai/v1", extra_body=(("include_reasoning", False),))
 
 
+def supports_reasoning_effort(target, value):
+    # The caller qualifies the selected model; tags cannot establish capability.
+    return (target.provider == "ollama" and target.endpoint == _OLLAMA_URL
+            and value == "none")
+
+
 def route_for(target) -> Route | None:
     """Keep destinations fixed independently of the caller's model name."""
     if target.provider == "openai":
