@@ -7,6 +7,20 @@ The peer binds to `127.0.0.1`. Without an implementation bridge, discovery
 skips the direct contract cases. Skipped cases provide no implementation
 or parity evidence. No paid service or real credential is required.
 
+## Release and Qwen gates
+
+`tests/run_suite.py --require-installed` runs the release suite against the
+installed wheel. It rejects unexpected skips and permits only the explicitly
+named Qwen tests that require the separately qualified tokenizer environment.
+The source-distribution test requires `build` and `setuptools>=80` and must
+run in the release environment. The separate `tests/run_qwen_qualification.py`
+gate requires every named Qwen test to be discovered and rejects all skips.
+CI runs it on Windows with CPython 3.14.6, pinned tokenizer dependencies and
+the checksum-verified public tokenizer and template downloaded by
+`qualification/exe040/fetch_fixtures.py`. This is credential-free fixture and
+transport-double coverage; it does not run Ollama or replace the recorded live
+qualification in [EXE-040](../docs/exe-040-context-admission-assessment.md).
+
 A **protocol double** is a controlled local HTTP peer. `test_protocol_double.py` checks that this test fixture itself records requests, serves scripted responses, interrupts a response, and holds a request until released. It does not exercise ExecIt. The **direct contract tests** use that fixture to exercise an actual ExecIt implementation via the bridge below, checking both the request sent and ExecIt's result, events and evidence. Passing the fixture tests alone does not demonstrate that ExecIt works.
 
 ## EXE-012 constraint qualification
