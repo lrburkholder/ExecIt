@@ -47,18 +47,13 @@ jobs:
           python -m venv "$check/venv"
           $python = Join-Path $check 'venv/Scripts/python.exe'
           & $python -m pip install $wheel.FullName
+          & $python -m pip install build "setuptools>=80"
           & $python -m pip check
           & $python -I -m tarfile -e $source.FullName $check
           Set-Location "$check/execit-$version"
           & $python -I -B -c "import execit, sys, pathlib, importlib.metadata as m; assert m.version('execit') == sys.argv[1] and pathlib.Path(execit.__file__).is_relative_to(sys.prefix)" $version
           & $python -E -B tests/run_contract.py
-          @'
-          import unittest
-          suite = unittest.defaultTestLoader.discover('tests')
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit(1)
-          '@ | & $python -E -B -
+          & $python -E -B tests/run_suite.py --require-installed
           $artifacts = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/verified"
           Copy-Item -LiteralPath $wheel.FullName, $source.FullName -Destination $artifacts
           Get-FileHash -Path "$artifacts/*" | Format-List | Out-String >> $env:GITHUB_STEP_SUMMARY
@@ -68,8 +63,29 @@ jobs:
           path: ${{ runner.temp }}/verified/
           if-no-files-found: error
 
+  qwen-qualification:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.6'
+      - name: Install the pinned Qwen test dependencies
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install -e ".[qwen35]" "jinja2==3.1.6"
+      - name: Verify pinned tokenizer fixtures and run Qwen tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B qualification/exe040/fetch_fixtures.py
+          python -B tests/run_qwen_qualification.py
+
   publish:
-    needs: verify
+    needs: [verify, qwen-qualification]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'lrburkholder/ExecIt'
     runs-on: ubuntu-latest
     environment:

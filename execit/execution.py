@@ -8,7 +8,7 @@ import time
 from threading import Event
 from uuid import uuid4
 
-from .request import Failure, Generation, ReasoningEffort, Target, _positive, preflight
+from .request import CountKind, Failure, Generation, ReasoningEffort, Target, TokenCount, _positive, preflight
 from .evidence import Attempt, BackendIdentity, CostEvidence, RequestedIdentity, summarize_tokens
 from .events import OutputPart, TerminalEvent
 
@@ -60,6 +60,7 @@ class Result:
     output_parts: tuple[OutputPart, ...] = ()
     requested_reasoning_effort: ReasoningEffort | None = None
     observed_reasoning_effort: None = None
+    preflight_tokens: TokenCount | None = None
 
     @property
     def input_token_completeness(self):
@@ -84,7 +85,8 @@ class Result:
         return RequestedIdentity(self.requested_target.provider, self.requested_target.model)
 
 
-async def _run_adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished):
+async def _run_adapter(request, credential, transport, on_attempt, stream, on_event, on_interrupted, import_finished,
+                       token_counter=None, on_count=None, can_dispatch=None):
     def load_backend():
         try:
             from ._openai import execute_once
@@ -94,7 +96,8 @@ async def _run_adapter(request, credential, transport, on_attempt, stream, on_ev
     import_finished.clear()
     execute_once = await asyncio.to_thread(load_backend)
     return await execute_once(request, credential, transport=transport, on_attempt=on_attempt,
-                              stream=stream, on_event=on_event, on_interrupted=on_interrupted)
+                              stream=stream, on_event=on_event, on_interrupted=on_interrupted,
+                              token_counter=token_counter, on_count=on_count, can_dispatch=can_dispatch)
 
 
 class Execution:
@@ -107,12 +110,13 @@ class Execution:
     """
 
     def __init__(self, request, *, credential_resolver=None, sink=None, stream=False, on_event=None, _transport=None,
-                 _sleep=asyncio.sleep):
+                 _sleep=asyncio.sleep, token_counter=None):
         self.request = request
         self.credential_resolver = credential_resolver
         self.sink = sink
         self._transport = _transport
         self._sleep = _sleep
+        self.token_counter = token_counter
         self.backoff_delays = []
         self.stream = stream
         self.on_event = on_event
@@ -127,6 +131,11 @@ class Execution:
         self._started = True
         run = _Run(self)
         failure = preflight(run.request, stream=run.stream)
+        if failure is None and run.request.context_limit is not None and not inspect.iscoroutinefunction(run.token_counter):
+            run.preflight_tokens = TokenCount(CountKind.UNAVAILABLE, None)
+            failure = Failure("constraint", "Request failed preflight", detail="context_count_unavailable")
+        elif failure is None and self.token_counter is not None and run.token_counter is None:
+            failure = Failure("configuration", "Request failed preflight", detail="context_counter_invalid")
         self.report = run.report(failure) if failure is not None else await run.execute()
 
         await run.deliver_terminal()
@@ -148,6 +157,8 @@ class _Run:
     def __init__(self, handle: Execution):
         self.handle = handle
         self.request, self.stream = handle.request, handle.stream
+        self.token_counter = handle.token_counter if inspect.iscoroutinefunction(handle.token_counter) else None
+        self.preflight_tokens = None
         self.started = datetime.now(timezone.utc)
         self.monotonic_started = time.monotonic()
         self.cleanup_deadline = None
@@ -241,11 +252,13 @@ class _Run:
         allowance = self.request.retry_allowance
         for ordinal in range(1, allowance + 2):
             self.interrupted = None
-            result = await _run_adapter(
-                self.request, credential, self.handle._transport, self.start_attempt, self.stream,
-                self.dispatch_event if self.handle.on_event is not None else None,
-                self.record_interruption, self.import_finished,
-            )
+            args = (self.request, credential, self.handle._transport, self.start_attempt, self.stream,
+                    self.dispatch_event if self.handle.on_event is not None else None,
+                    self.record_interruption, self.import_finished)
+            if self.token_counter is None:
+                result = await _run_adapter(*args)
+            else:
+                result = await _run_adapter(*args, self.token_counter, self.record_count, lambda: not self.abandoned)
             if self.abandoned:
                 return result
             self.history.extend(replace(attempt, ordinal=ordinal) for attempt in result.attempts)
@@ -257,6 +270,9 @@ class _Run:
                 return result
             self.handle.backoff_delays.append(delay)
             await self.handle._sleep(delay)
+
+    def record_count(self, count):
+        self.preflight_tokens = count
 
     @property
     def phase(self):
@@ -311,6 +327,7 @@ class _Run:
             finish_reason=getattr(result, "finish_reason", None),
             output_parts=getattr(result, "output_parts", ()),
             requested_reasoning_effort=safe_effort,
+            preflight_tokens=self.preflight_tokens,
         )
 
     async def dispatch_event(self, event, *, allow_after_stop=False):

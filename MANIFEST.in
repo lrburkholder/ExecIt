@@ -1,2 +1,4 @@
 recursive-include tests *.py
 include qualification/exe024/ollama_probe.py
+include docs/exe-040-context-admission-assessment.md
+recursive-include qualification/exe040 *.py *.json Modelfile

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from enum import Enum
 import math
+import hashlib
+import json
 
 from . import _routes
 
@@ -46,6 +48,40 @@ class Constraint(Enum):
     REMOTE_TERMINATION = "remote_termination"
 
 
+class CountKind(Enum):
+    EXACT = "exact"
+    CONSERVATIVE = "conservative"
+    ESTIMATED = "estimated"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class TokenCount:
+    kind: CountKind
+    value: int | None
+    provenance: str | None = None
+    binding: str | None = None
+    context_limit: int | None = None
+
+    @property
+    def source(self):
+        return "caller_counter"
+
+
+def count_binding(target: Target, body: bytes) -> str:
+    """Bind a counter result to the selected target and serialized request."""
+    identity = json.dumps([target.provider, target.model, target.endpoint],
+                          ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(len(identity).to_bytes(8, "big") + identity + body).hexdigest()
+
+
+@dataclass(frozen=True)
+class ContextLimit:
+    limit: int
+    output_reservation: int
+    safety_margin: int
+
+
 @dataclass(frozen=True)
 class Request:
     request_id: str
@@ -57,6 +93,7 @@ class Request:
     retry_allowance: int = 1
     timeout: float = 30
     cleanup_timeout: float = 5
+    context_limit: ContextLimit | None = None
 
 
 @dataclass(frozen=True)
@@ -176,7 +213,16 @@ def preflight(request: Request, *, stream: bool = False) -> Failure | None:
         return route
     if not isinstance(request.request_id, str) or not request.request_id:
         return _reject("configuration")
-    return (_validate_credential(request.credential, route)
+    failure = (_validate_credential(request.credential, route)
             or _validate_controls(request, stream)
             or _validate_messages(request.messages)
             or _validate_generation(request.generation, request.target))
+    if failure is not None or request.context_limit is None:
+        return failure
+    policy = request.context_limit
+    if (type(policy) is not ContextLimit or type(policy.limit) is not int or policy.limit < 1
+            or type(policy.output_reservation) is not int or policy.output_reservation < 1
+            or type(policy.safety_margin) is not int or policy.safety_margin < 0
+            or request.generation.max_output_tokens != policy.output_reservation):
+        return _reject("constraint", "context_policy_invalid")
+    return None

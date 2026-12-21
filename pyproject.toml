@@ -25,6 +25,9 @@ dependencies = [
     "httpcore2==2.18.0",
 ]
 
+[project.optional-dependencies]
+qwen35 = ["tokenizers==0.22.2"]
+
 [project.urls]
 Repository = "https://github.com/lrburkholder/ExecIt"
 Issues = "https://github.com/lrburkholder/ExecIt/issues"
