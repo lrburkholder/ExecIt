@@ -95,6 +95,10 @@ in place of `Constraint.STREAMING`, omit `stream` and `on_event`, and read
 `result.content`. A failed preflight or missing key yields zero attempts.
 Check `result.failure` even if the callback already displayed text.
 
+Provider HTTP 400 failures use the generic `rejected` detail; they do not
+establish that a context limit was exceeded. See the [rejection diagnostics
+qualification](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-037-provider-rejections.md) for the evidence and limits.
+
 ### Experimental local and hosted targets
 
 Select one exact target and its credential mode. These examples only construct
