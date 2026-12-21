@@ -1,0 +1,39 @@
+{
+  "server_version": "0.40.24",
+  "model": "exe040-qwen35:9b",
+  "model_digest": "5852b52876b93f88a1d3b8f6a9888e3f6f904a38dff024a18f28831f6cbc1048",
+  "context_limit": 8192,
+  "tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+  "initial_decomposed_observation": {"hf_nfc_count": 20, "provider_input": 21},
+  "counter_normalizer": "none",
+  "deterministic_fuzz": {"seed": 40040, "cases": 60, "matches": 60},
+  "corpus": [
+    {"case": "cjk", "count": 19, "provider_input": 19, "stream": false},
+    {"case": "decomposed", "count": 21, "provider_input": 21, "stream": false},
+    {"case": "emoji", "count": 37, "provider_input": 37, "stream": true},
+    {"case": "rtl", "count": 24, "provider_input": 24, "stream": false},
+    {"case": "hangul-jamo", "count": 34, "provider_input": 34, "stream": false},
+    {"case": "combining-marks", "count": 25, "provider_input": 25, "stream": false},
+    {"case": "nonlatin-digits", "count": 37, "provider_input": 37, "stream": false},
+    {"case": "format-characters", "count": 24, "provider_input": 24, "stream": false},
+    {"case": "astral-symbols", "count": 43, "provider_input": 43, "stream": false},
+    {"case": "casefold", "count": 35, "provider_input": 35, "stream": false},
+    {"case": "indic-marks", "count": 34, "provider_input": 34, "stream": false},
+    {"case": "combining-order", "count": 27, "provider_input": 27, "stream": false},
+    {"case": "compatibility", "count": 32, "provider_input": 32, "stream": false},
+    {"case": "non-breaking-space", "count": 26, "provider_input": 26, "stream": false},
+    {"case": "whitespace", "count": 18, "provider_input": 18, "stream": false},
+    {"case": "system", "count": 29, "provider_input": 29, "stream": false},
+    {"case": "multiturn", "count": 42, "provider_input": 42, "stream": false},
+    {"case": "multiturn-stream", "count": 35, "provider_input": 35, "stream": true}
+  ],
+  "multiturn_boundaries": [
+    {"count": 6143, "reservation": 2048, "status": "completed", "provider_input": 6143, "provider_output": 2, "calls": 1},
+    {"count": 6144, "reservation": 2048, "status": "completed", "provider_input": 6144, "provider_output": 2, "calls": 1},
+    {"count": 6145, "reservation": 2048, "status": "failed", "failure": "context_limit_exceeded", "provider_input": null, "provider_output": null, "calls": 0},
+    {"count": 4095, "reservation": 4096, "status": "completed", "provider_input": 4095, "provider_output": 2, "calls": 1},
+    {"count": 4096, "reservation": 4096, "status": "completed", "provider_input": 4096, "provider_output": 2, "calls": 1},
+    {"count": 4097, "reservation": 4096, "status": "failed", "failure": "context_limit_exceeded", "provider_input": null, "provider_output": null, "calls": 0}
+  ],
+  "multiturn_full_output": {"count": 6144, "reservation": 2048, "provider_input": 6144, "provider_output": 2048, "finish_reason": "length", "calls": 1}
+}

@@ -1,0 +1,37 @@
+{
+  "environment": {
+    "python": "CPython 3.14.6 Windows x64",
+    "ollama_server": "0.40.24",
+    "model": "exe040-qwen35:9b",
+    "model_digest": "5852b52876b93f88a1d3b8f6a9888e3f6f904a38dff024a18f28831f6cbc1048",
+    "renderer": "qwen3.5",
+    "parser": "qwen3.5",
+    "serving_context_length": 8192,
+    "loaded_context_length": 8192,
+    "tokenizer_revision": "cc5442c03a5c0bff0bd4c6888d9a40029c637733",
+    "tokenizer_sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+    "tokenizers_version": "0.22.2",
+    "base_vocab_matches": 248044,
+    "added_token_matches": 26,
+    "merge_matches": 247587
+  },
+  "boundaries": [
+    {"count": 6143, "reservation": 2048, "status": "completed", "provider_input": 6143, "provider_output": 2, "calls": 1},
+    {"count": 6144, "reservation": 2048, "status": "completed", "provider_input": 6144, "provider_output": 2, "calls": 1},
+    {"count": 6145, "reservation": 2048, "status": "failed", "failure": "context_limit_exceeded", "provider_input": null, "provider_output": null, "calls": 0},
+    {"count": 4095, "reservation": 4096, "status": "completed", "provider_input": 4095, "provider_output": 2, "calls": 1},
+    {"count": 4096, "reservation": 4096, "status": "completed", "provider_input": 4096, "provider_output": 2, "calls": 1},
+    {"count": 4097, "reservation": 4096, "status": "failed", "failure": "context_limit_exceeded", "provider_input": null, "provider_output": null, "calls": 0}
+  ],
+  "full_output": [
+    {"count": 6144, "reservation": 2048, "provider_input": 6144, "provider_output": 892, "finish_reason": "stop", "calls": 1},
+    {"count": 6144, "reservation": 2048, "provider_input": 6144, "provider_output": 2048, "finish_reason": "length", "calls": 1}
+  ],
+  "corpus": [
+    {"case": "spaces", "stream": false, "count": 16, "provider_input": 16},
+    {"case": "digits", "stream": false, "count": 50, "provider_input": 50},
+    {"case": "punctuation", "stream": false, "count": 36, "provider_input": 36},
+    {"case": "repetition", "stream": false, "count": 208, "provider_input": 208},
+    {"case": "stream", "stream": true, "count": 19, "provider_input": 19}
+  ]
+}

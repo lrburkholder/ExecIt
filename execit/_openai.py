@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import asyncio
 import inspect
 from json import JSONDecodeError
+import json
 import re
 from importlib.metadata import PackageNotFoundError, version
 
@@ -23,7 +24,7 @@ from pydantic_ai.models.openai import OpenAIChatModel, OpenAIStreamedResponse
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from . import _routes
-from .request import Failure
+from .request import CountKind, Failure, Target, TokenCount, count_binding
 from ._retry import is_before_send
 from ._sse import _SSECompletionTracker
 from .evidence import Attempt, BackendIdentity
@@ -82,13 +83,71 @@ def _chat_client(route, credential, http):
 
 class _TrackingTransport(httpx2.AsyncBaseTransport):
     """Observe completion while retaining the caller's transport ownership."""
-    def __init__(self, transport, *, owned, tracker, keyless):
+    def __init__(self, transport, *, owned, tracker, keyless, policy=None, target=None,
+                 counter=None, on_count=None, on_admitted=None, can_dispatch=None):
         self.transport = transport
         self.owned = owned
         self.tracker = tracker
         self.keyless = keyless
+        self.policy, self.counter = policy, counter
+        self.target = Target(target.provider, target.model, target.endpoint) if target is not None else None
+        self.on_count, self.on_admitted = on_count, on_admitted
+        self.can_dispatch = can_dispatch
+        self.rejection = None
 
     async def handle_async_request(self, request):
+        if self.policy is not None or self.counter is not None:
+            recorded = False
+            try:
+                body = request.content
+                payload = json.loads(body)
+                if (payload.get("model") != self.target.model or
+                        (self.policy is not None and
+                         payload.get("max_completion_tokens") != self.policy.output_reservation)):
+                    raise ValueError("Unexpected prepared request")
+                target = Target(self.target.provider, self.target.model, self.target.endpoint)
+                count = await self.counter(target, body)
+                if self.can_dispatch is not None and not self.can_dispatch():
+                    raise asyncio.CancelledError
+                if (type(count) is not TokenCount or type(count.kind) is not CountKind or
+                        (count.kind is CountKind.UNAVAILABLE and count.value is not None) or
+                        (count.kind is not CountKind.UNAVAILABLE and
+                         (type(count.value) is not int or count.value < 0)) or
+                        (count.provenance is not None and
+                         (type(count.provenance) is not str or
+                          re.fullmatch(r"[0-9a-f]{64}", count.provenance) is None)) or
+                        (count.context_limit is not None and
+                         (type(count.context_limit) is not int or count.context_limit < 1))):
+                    raise ValueError("Invalid count")
+                qualified = count.kind in (CountKind.EXACT, CountKind.CONSERVATIVE)
+                if qualified and (count.provenance is None or
+                                  count.binding != count_binding(self.target, body)):
+                    raise ValueError("Unbound count")
+                if self.policy is not None and (not qualified or
+                                                (count.context_limit is not None and
+                                                 self.policy.limit > count.context_limit)):
+                    if self.on_count is not None and count.kind in (CountKind.ESTIMATED, CountKind.UNAVAILABLE):
+                        self.on_count(TokenCount(count.kind, count.value, count.provenance))
+                        recorded = True
+                    raise ValueError("Unqualified count")
+                if self.on_count is not None:
+                    self.on_count(TokenCount(count.kind, count.value, count.provenance,
+                                             context_limit=count.context_limit))
+                    recorded = True
+                if (self.policy is not None and
+                        count.value + self.policy.output_reservation + self.policy.safety_margin > self.policy.limit):
+                    self.rejection = "context_limit_exceeded"
+                    raise ValueError("Context limit exceeded")
+            except Exception:
+                if not recorded and self.on_count is not None:
+                    self.on_count(TokenCount(CountKind.UNAVAILABLE, None))
+                if self.policy is not None:
+                    self.rejection = self.rejection or "context_count_unavailable"
+                    raise
+            if self.can_dispatch is not None and not self.can_dispatch():
+                raise asyncio.CancelledError
+            if self.policy is not None and self.on_admitted is not None:
+                self.on_admitted()
         if self.keyless:
             request.headers.pop("Authorization", None)
         response = await self.transport.handle_async_request(request)
@@ -386,7 +445,7 @@ def _classify_failure(exc, evidence, *, owned_transport):
 
 
 async def execute_once(request, credential, *, transport=None, on_attempt=None, stream=False, on_event=None,
-                       on_interrupted=None):
+                       on_interrupted=None, token_counter=None, on_count=None, can_dispatch=None):
     """Issue one direct request; no retry or raw provider error is exposed."""
     try:
         backend_version = version("pydantic-ai-slim")
@@ -397,6 +456,11 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
     owned_transport = transport is None
     failure = None
     before_send = False
+    client_transport = None
+    def start_attempt():
+        evidence.started = datetime.now(timezone.utc)
+        if on_attempt is not None:
+            on_attempt(evidence.started)
     try:
         route = _routes.route_for(request.target)
         if route is None:
@@ -404,14 +468,15 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
         messages, settings = _map_request(request, route)
         client_transport = _TrackingTransport(
             transport if transport is not None else httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
-            owned=owned_transport, tracker=tracker, keyless=route.keyless)
+            owned=owned_transport, tracker=tracker, keyless=route.keyless,
+            policy=request.context_limit, target=request.target, counter=token_counter,
+            on_count=on_count, on_admitted=start_attempt, can_dispatch=can_dispatch)
         async with httpx2.AsyncClient(transport=client_transport, trust_env=False, follow_redirects=False) as http:
             async with _chat_client(route, credential, http) as client:
                 provider = _OllamaProvider if request.target.provider == "ollama" else OpenAIProvider
                 model = _ObservedModel(request.target.model, provider=provider(openai_client=client))
-                evidence.started = datetime.now(timezone.utc)
-                if on_attempt is not None:
-                    on_attempt(evidence.started)
+                if request.context_limit is None:
+                    start_attempt()
                 if stream:
                     async with direct.model_request_stream(model, messages, model_settings=settings) as streamed:
                         await _consume_stream(streamed, tracker, evidence, on_event)
@@ -426,7 +491,10 @@ async def execute_once(request, credential, *, transport=None, on_attempt=None, 
             on_interrupted(evidence.result("cancelled", credential, failure))
         raise
     except Exception as exc:
-        failure, before_send = _classify_failure(exc, evidence, owned_transport=owned_transport)
+        if client_transport is not None and client_transport.rejection is not None:
+            failure = Failure("constraint", "Request failed preflight", detail=client_transport.rejection)
+        else:
+            failure, before_send = _classify_failure(exc, evidence, owned_transport=owned_transport)
 
     if evidence.callback_failed:
         failure = Failure("callback", "Stream callback failed", phase="callback")

@@ -43,6 +43,13 @@ of request IDs, model names and references. ExecIt does not provide interactive
 sign-in, subscription access or key storage. Synthetic checks cannot verify
 provider access, model availability, account limits or billing.
 
+This checkout also supports caller-supplied token counting and mandatory
+context admission. It includes a narrowly qualified optional local Qwen 3.5
+counter; other counters and runtimes must be qualified by the caller. See
+the [context admission contract and qualification](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-040-context-admission-assessment.md)
+for the API, trust requirements and local comparison. This capability is not
+part of the published 0.1.0 contract.
+
 ## Direct inference
 
 The following example uses `OPENAI_MODEL` for an explicitly selected Chat
