@@ -189,7 +189,7 @@ that continues after cancellation can be marked as incomplete cleanup because
 synchronous worker threads cannot be forcibly stopped.
 
 Applications can optionally measure elapsed time and time to first delivered
-content with a monotonic clock. The [timing example](docs/exe-038-timing.md)
+content with a monotonic clock. The [timing example](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-038-timing.md)
 defines the measurement boundaries and unavailable values.
 
 The provider's finish reason is separate from execution status and may be
