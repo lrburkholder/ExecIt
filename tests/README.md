@@ -41,7 +41,7 @@ python -B -m unittest -v test_direct_contract.FreeModelContractTests
 ```
 
 The bridge accepts `provider` and `model` alongside `custom_endpoint`.
-`credential=None` passes no reference. Only Ollama at the fixed loopback URL
+`credential=None` passes no reference. Only Ollama at a qualified loopback URL
 accepts it. Tests cover unlisted names as well as the live-tested tags in the
 [Ollama matrix](../docs/exe-024-free-model-qualification.md#ollama-compatibility-matrix).
 `transport_urls` records attempted URLs before the test transport checks the

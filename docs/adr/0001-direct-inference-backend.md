@@ -25,7 +25,8 @@ Free local and hosted model qualification is tracked in [EXE-024](https://github
 
 EXE-014 retains its fixed OpenAI endpoint. [EXE-024](../exe-024-free-model-qualification.md)
 adds two explicitly selected Chat Completions providers using the same backend.
-The keyless Ollama route fixes the loopback address and passes through the
+The keyless Ollama route fixes the loopback host and path, permits an explicitly
+selected port, and passes through the
 caller's model name. The [compatibility matrix](../exe-024-free-model-qualification.md#ollama-compatibility-matrix)
 records test evidence independently of model admission. Groq fixes both
 the address and model and requires its own credential reference. Neither permits arbitrary
