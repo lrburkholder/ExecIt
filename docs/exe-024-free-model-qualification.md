@@ -32,15 +32,22 @@ ExecIt appends `/chat/completions` to the selected base URL.
 
 | Provider | Model | Required base URL | Credential |
 | --- | --- | --- | --- |
-| `ollama` | Caller-supplied model name | `http://127.0.0.1:11434/v1` | Explicit `None`. No resolver call or Authorization header. |
+| `ollama` | Caller-supplied model name | `http://127.0.0.1:<port>/v1`, with an explicit decimal port from 1 to 65535 and no leading zeroes | Explicit `None`. No resolver call or Authorization header. |
 | `groq` | `openai/gpt-oss-20b` | `https://api.groq.com/openai/v1` | Opaque reference to a Groq key, resolved at execution. |
 
-Different ports, trailing slashes, query strings, hosted Ollama endpoints,
+Trailing slashes, query strings, hosted Ollama endpoints,
 routers and arbitrary compatible URLs are unsupported. A missing or
 mismatched endpoint fails preflight. The `openai/` prefix in the Groq model
 ID is part of the model name. ExecIt never selects another destination on
 error. The original `openai` provider still requires `endpoint=None` and
 uses only `https://api.openai.com/v1/chat/completions`.
+
+The default Ollama port is 11434; a caller may select another qualifying port
+explicitly. ExecIt does not discover ports, follow redirects, or fall back.
+Loopback selection does not establish server ownership, privacy, isolation,
+or zero cost. The caller is responsible for starting and identifying its server,
+containing it, and protecting against unrelated local processes. Alternative
+ports have synthetic coverage; the live model observations below used 11434.
 
 ### Ollama compatibility matrix
 
@@ -80,7 +87,7 @@ setting is omitted, other names, including aliases for those weights, use the
 server's default reasoning behavior.
 
 Callers can explicitly set `Generation(reasoning_effort=ReasoningEffort.NONE)`
-for any model at the fixed Ollama endpoint; other providers and values fail
+for any model at a qualified Ollama endpoint; other providers and values fail
 preflight. Selecting it asserts that the caller has qualified the setting for
 their model and server. Both streaming and non-streaming dispatch for the
 canonical name, the reported alias, and an arbitrary custom alias are checked
@@ -269,7 +276,7 @@ deferral for free-model work. EXE-016 owns Battalion integration and parity.
 
 | Target | Verified here | Remaining work before adoption |
 | --- | --- | --- |
-| Ollama | Keyless fixed URL, both modes and shared controls above. See the per-model live checks for observed behavior. | Map Battalion's LiteLLM `ollama_chat/` naming and native base address explicitly. Verify any additional model and its generation settings separately. |
+| Ollama | Keyless loopback URL with an explicitly selected port, both modes and shared controls above. See the per-model live checks for observed behavior. | Map Battalion's LiteLLM `ollama_chat/` naming and native base address explicitly. Verify any additional model and its generation settings separately. |
 | Groq | Fixed hosted URL, resolved bearer header, text request, synthetic error and stream handling | EXE-032 owns authenticated verification. Check Battalion transcript and credential mapping in EXE-016. |
 
 For both, preserve unknown usage and cost in durable records. Reconcile

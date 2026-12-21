@@ -22,7 +22,7 @@ authenticated provider behavior or support on other platforms.
 
 ## EXE-014 public boundary
 
-For the subsequent fixed Ollama and Groq routes, including the keyless
+For the subsequent qualified Ollama and Groq routes, including the keyless
 exception to credential resolution, see [EXE-024](exe-024-free-model-qualification.md).
 
 `execit` exports `Request`, `Target`, `Message`, `Generation`, `Execution`,

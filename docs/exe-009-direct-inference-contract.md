@@ -6,7 +6,8 @@ This is a design contract, not an implemented or released Python API. [EXE-014](
 
 [EXE-024](exe-024-free-model-qualification.md) extends the initial target and
 credential rules below. Both additional routes require an exact provider
-and base URL. Groq requires its listed model. Ollama passes the caller's
+and a qualified base URL. Groq requires its listed model. Ollama permits an
+explicit port on the numeric loopback URL and passes the caller's
 model name through unchanged, including untested names. Only Ollama accepts
 `credential=None`. The OpenAI endpoint rule remains unchanged.
 

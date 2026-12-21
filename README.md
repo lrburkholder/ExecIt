@@ -136,7 +136,12 @@ before running either request. OpenAI still rejects all endpoint overrides.
 
 For Ollama, replace `qwen2.5:0.5b` with a model name from `ollama list`. New
 models that support text Chat Completions need no ExecIt release. Keep the
-loopback URL and `credential=None`. ExecIt sends the name unchanged. Preflight
+loopback URL and `credential=None`. You may explicitly select another port,
+for example `http://127.0.0.1:11435/v1`; ports 1–65535 must use decimal
+digits without leading zeroes. ExecIt does not discover ports, follow redirects,
+or fall back to another endpoint. Selecting a loopback endpoint does not prove
+server ownership, privacy, isolation, or zero cost: the caller must start,
+identify, and protect its own server. ExecIt sends the name unchanged. Preflight
 doesn't check whether the model is installed or supports your settings.
 Use the [compatibility matrix](https://github.com/lrburkholder/ExecIt/blob/main/docs/exe-024-free-model-qualification.md#ollama-compatibility-matrix)
 to see which models have live results, or run the
@@ -145,7 +150,7 @@ against your own model.
 
 To request the qualified Ollama reasoning setting explicitly, set
 `generation=Generation(reasoning_effort=ReasoningEffort.NONE)` (import both
-types from `execit`). It is accepted for any model name at the fixed Ollama
+types from `execit`). It is accepted for any model name at a qualified Ollama
 endpoint. Other values and routes fail preflight. Selecting it asserts that
 you have qualified the setting for your model and server; ExecIt sends the
 name unchanged and cannot verify the installed model or whether the server

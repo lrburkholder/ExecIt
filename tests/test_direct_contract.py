@@ -373,7 +373,7 @@ class FreeModelContractTests(unittest.TestCase):
                     (dict(custom_endpoint=None), "unsupported_target"),
                     (dict(custom_endpoint=other["custom_endpoint"]), "unsupported_target"),
                     (dict(custom_endpoint=route["custom_endpoint"] + "?key=secret"), "unsupported_target"),
-                    (dict(custom_endpoint=server.url + "/v1"), "unsupported_target"),
+                    (dict(custom_endpoint=server.url + "/v1/"), "unsupported_target"),
                     (dict(constraints=("local_only",)), "locality_unverified"),
                     (dict(constraints=("zero_cost",)), "zero_cost_unverified"),
                     (dict(credential=other["credential"]), "credential_reference_required" if route is self.hosted
